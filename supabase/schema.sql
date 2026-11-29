@@ -1238,3 +1238,122 @@ create policy hygiene_photos_ajouter on storage.objects for insert to authentica
   with check (bucket_id = 'hygiene' and public.est_membre(((storage.foldername(name))[1])::uuid));
 create policy hygiene_photos_retirer on storage.objects for delete to authenticated
   using (bucket_id = 'hygiene' and public.est_patron(((storage.foldername(name))[1])::uuid));
+
+-- ================= Migration 20 : équipe Hygiène (cuisine, tablette, code à 4 chiffres) (29/11/2026) =================
+-- Nouveau rôle « cuisine » : ne voit que l'onglet Hygiène (comme le barman, aucun prix d'achat ni marge).
+alter table public.membres     drop constraint if exists membres_role_check;
+alter table public.membres     add  constraint membres_role_check     check (role in ('patron','barman','cuisine'));
+alter table public.invitations drop constraint if exists invitations_role_check;
+alter table public.invitations add  constraint invitations_role_check check (role in ('patron','barman','cuisine'));
+
+create or replace function public.inviter(p_etab uuid, p_role text) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare c text;
+begin
+  if not est_patron(p_etab) then raise exception 'Réservé au patron'; end if;
+  if p_role not in ('patron','barman','cuisine') then raise exception 'Rôle inconnu'; end if;
+  loop
+    c := upper(substr(translate(encode(gen_random_bytes(8),'base64'),'+/=0O1lI',''),1,6));
+    exit when char_length(c) = 6 and not exists(select 1 from invitations where code = c);
+  end loop;
+  insert into invitations(code, etab_id, role, cree_par) values (c, p_etab, p_role, auth.uid());
+  return c;
+end $$;
+
+-- Équipiers qui signent les relevés (prénom + code à 4 chiffres). Le code n'est jamais lisible : seule son empreinte est gardée.
+create table if not exists public.hyg_equipe (
+  id        bigint generated always as identity primary key,
+  etab_id   uuid not null references public.etablissements(id) on delete cascade,
+  prenom    text not null check (char_length(trim(prenom)) between 1 and 40),
+  pin_hash  text not null,
+  actif     boolean not null default true,
+  echecs    int not null default 0,
+  bloque_jusqua timestamptz,
+  cree_le   timestamptz not null default now()
+);
+create index if not exists hyg_equipe_etab on public.hyg_equipe(etab_id);
+alter table public.hyg_equipe enable row level security;
+revoke all on public.hyg_equipe from anon, authenticated;   -- accès uniquement par les fonctions ci-dessous
+
+alter table public.hygiene add column if not exists equipier bigint references public.hyg_equipe(id) on delete set null;
+
+-- Liste des équipiers (sans les codes), pour tous les membres
+create or replace function public.hyg_equipe_liste(p_etab uuid) returns table(id bigint, prenom text, actif boolean)
+language sql stable security definer set search_path = public as $$
+  select q.id, q.prenom, q.actif from hyg_equipe q where q.etab_id = p_etab and est_membre(p_etab) order by q.actif desc, lower(q.prenom);
+$$;
+
+-- Ajouter un équipier, ou changer son prénom / son code / le désactiver (patron)
+create or replace function public.hyg_equipe_enregistrer(p_etab uuid, p_id bigint, p_prenom text, p_pin text, p_actif boolean default true) returns bigint
+language plpgsql security definer set search_path = public, extensions as $$
+declare v bigint;
+begin
+  if not est_patron(p_etab) then raise exception 'Réservé au patron'; end if;
+  if p_pin is not null and p_pin !~ '^[0-9]{4}$' then raise exception 'Le code doit faire 4 chiffres'; end if;
+  if p_id is null then
+    if p_pin is null then raise exception 'Le code doit faire 4 chiffres'; end if;
+    if (select count(*) from hyg_equipe where etab_id = p_etab) >= 60 then raise exception 'Trop d''équipiers'; end if;
+    insert into hyg_equipe(etab_id, prenom, pin_hash) values (p_etab, trim(p_prenom), crypt(p_pin, gen_salt('bf', 8))) returning id into v;
+  else
+    update hyg_equipe set prenom = coalesce(nullif(trim(p_prenom), ''), prenom),
+      pin_hash = case when p_pin is null then pin_hash else crypt(p_pin, gen_salt('bf', 8)) end,
+      echecs = case when p_pin is null then echecs else 0 end,
+      bloque_jusqua = case when p_pin is null then bloque_jusqua end,
+      actif = coalesce(p_actif, actif)
+    where id = p_id and etab_id = p_etab returning id into v;
+    if v is null then raise exception 'Équipier introuvable'; end if;
+  end if;
+  return v;
+end $$;
+
+create or replace function public.hyg_equipe_retirer(p_etab uuid, p_id bigint) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not est_patron(p_etab) then raise exception 'Réservé au patron'; end if;
+  delete from hyg_equipe where id = p_id and etab_id = p_etab;
+end $$;
+
+-- Vérifier un code (5 essais faux = bloqué 5 minutes). Renvoie {ok, prenom} ou {ok:false, err:'code'|'bloque'|'inconnu'}.
+create or replace function public._hyg_verif(p_etab uuid, p_id bigint, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare q hyg_equipe;
+begin
+  select * into q from hyg_equipe where id = p_id and etab_id = p_etab and actif for update;
+  if q.id is null then return jsonb_build_object('ok', false, 'err', 'inconnu'); end if;
+  if q.bloque_jusqua is not null and q.bloque_jusqua > now() then
+    return jsonb_build_object('ok', false, 'err', 'bloque', 'min', ceil(extract(epoch from q.bloque_jusqua - now()) / 60)); end if;
+  if p_pin is null or q.pin_hash <> crypt(p_pin, q.pin_hash) then
+    update hyg_equipe set echecs = case when echecs + 1 >= 5 then 0 else echecs + 1 end,
+      bloque_jusqua = case when echecs + 1 >= 5 then now() + interval '5 minutes' end where id = q.id;
+    return jsonb_build_object('ok', false, 'err', case when q.echecs + 1 >= 5 then 'bloque' else 'code' end, 'min', 5);
+  end if;
+  if q.echecs > 0 then update hyg_equipe set echecs = 0, bloque_jusqua = null where id = q.id; end if;
+  return jsonb_build_object('ok', true, 'prenom', q.prenom);
+end $$;
+
+create or replace function public.hyg_verif_code(p_etab uuid, p_id bigint, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+begin
+  if not est_membre(p_etab) then raise exception 'Accès refusé'; end if;
+  return _hyg_verif(p_etab, p_id, p_pin);
+end $$;
+
+-- Enregistrer un relevé signé par un équipier (le prénom vient de la base, pas de l'appareil)
+create or replace function public.hyg_enregistrer(p_etab uuid, p_id bigint, p_pin text, p_type text, p_data jsonb, p_alerte boolean) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare v jsonb; r hygiene;
+begin
+  if not est_membre(p_etab) then raise exception 'Accès refusé'; end if;
+  v := _hyg_verif(p_etab, p_id, p_pin);
+  if not (v->>'ok')::boolean then return v; end if;
+  insert into hygiene(etab_id, type, par, par_nom, equipier, data, alerte)
+    values (p_etab, p_type, auth.uid(), v->>'prenom', p_id, coalesce(p_data, '{}'::jsonb), coalesce(p_alerte, false)) returning * into r;
+  return jsonb_build_object('ok', true, 'id', r.id, 'le', r.le, 'prenom', r.par_nom);
+end $$;
+
+revoke all on function public.hyg_equipe_liste(uuid), public.hyg_equipe_enregistrer(uuid,bigint,text,text,boolean),
+  public.hyg_equipe_retirer(uuid,bigint), public._hyg_verif(uuid,bigint,text), public.hyg_verif_code(uuid,bigint,text),
+  public.hyg_enregistrer(uuid,bigint,text,text,jsonb,boolean) from public, anon;
+grant execute on function public.hyg_equipe_liste(uuid), public.hyg_equipe_enregistrer(uuid,bigint,text,text,boolean),
+  public.hyg_equipe_retirer(uuid,bigint), public.hyg_verif_code(uuid,bigint,text),
+  public.hyg_enregistrer(uuid,bigint,text,text,jsonb,boolean) to authenticated;

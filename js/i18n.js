@@ -14,7 +14,7 @@
   window.DOSIS_LANGSW = mountSwitch;
   if (LANG === "fr") { window.DOSIS_T = s => s; return; }
   const base = (document.currentScript && document.currentScript.src || "").replace(/i18n\.js(\?.*)?$/, "");
-  document.write('<script src="' + base + "i18n-" + LANG + '.js?v=2"><\/script>');
+  document.write('<script src="' + base + "i18n-" + LANG + '.js?v=3"><\/script>');
 
   const norm = s => s.replace(/\s+/g, " ").trim();
   // petits mots qui reviennent au milieu des montants (« 12,00 € TTC », « Alcool · TVA 19 % »)

@@ -425,3 +425,13 @@ nav button.svcbtn .dot svg{width:20px;height:20px}
 .iabtn b{font-size:14.5px}.iabtn small{font-size:12px;color:var(--mut);line-height:1.4}
 .iabtn .pro{flex:none;font-size:11px;font-weight:700;padding:3px 8px;border-radius:999px;background:var(--amber);color:#1a1208}
 .iabtn.busy{opacity:.75;pointer-events:none}
+/* Hygiène : choix du prénom et clavier du code */
+.hygWho{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px;margin-top:6px}
+.hygWho .btn{font-size:17px;padding:18px 10px}
+.hygDots{display:flex;justify-content:center;gap:16px;margin:18px 0 22px}
+.hygDots span{width:16px;height:16px;border-radius:50%;border:2px solid var(--line2)}
+.hygDots span.on{background:var(--amber);border-color:var(--amber)}
+.hygPad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;max-width:320px;margin:0 auto}
+.hygPad button{border:1px solid var(--line);background:var(--card2);color:inherit;border-radius:16px;font-size:26px;font-weight:600;padding:16px 0;min-height:64px}
+.hygPad button:active{background:var(--line)}
+body.poste .main, body.poste main{padding-bottom:24px}

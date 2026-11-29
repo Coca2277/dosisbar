@@ -12,7 +12,10 @@ let MODE = "demo";          // "demo" (tout dans ce navigateur) ou "cloud" (comp
 let ME = null;              // utilisateur connecté
 let ETAB = null;            // {id, nom, role}
 const isPatron = () => MODE === "demo" || (ETAB && ETAB.role === "patron");
-const isBarman = () => MODE === "cloud" && ETAB && ETAB.role === "barman";
+const isBarman = () => MODE === "cloud" && ETAB && (ETAB.role === "barman" || ETAB.role === "cuisine");   // équipe : ni prix d'achat ni marges
+const isCuisine = () => MODE === "cloud" && ETAB && ETAB.role === "cuisine";   // ne voit que l'onglet Hygiène
+const hygOnly = () => isCuisine() || (typeof hygPoste === "function" && hygPoste());   // cuisine, ou tablette verrouillée en poste hygiène
+const ROLE_NOM = r => r === "patron" ? "Patron" : r === "cuisine" ? "Cuisine" : "Barman";
 
 /* ================= Données ================= */
 const CATS = {Rhum:"🥃",Whisky:"🥃",Gin:"🍸",Vodka:"🍸",Anisé:"🌿",Liqueur:"🥃",Bière:"🍺","Bière pression":"🍺",Cidre:"🍏",Vin:"🍷",Champagne:"🍾",Soft:"🥤",Jus:"🍊",Sirop:"🍒",Eau:"💧",Café:"☕",Thé:"🍵",Chocolat:"🍫",Lait:"🥛",Autre:"🍶"};
@@ -588,16 +591,20 @@ function navSync() {
   const cur = view === "menu" && menuKind === "c" ? "cuisine" : view;
   document.querySelectorAll("nav button").forEach(b => { b.classList.toggle("on", b.dataset.v === cur);
     b.hidden = (isBarman() && b.dataset.v !== "service" && b.dataset.v !== "hyg") || (b.dataset.v === "cuisine" && !restoOn())
-      || (b.dataset.v === "hyg" && !(isBarman() && typeof hygAllowed === "function" && hygAllowed())); });
+      || (b.dataset.v === "hyg" && !(isBarman() && typeof hygAllowed === "function" && hygAllowed())) || (hygOnly() && b.dataset.v !== "hyg"); });
+  const nv = document.querySelector("nav"); if (nv) nv.hidden = hygOnly() && !isCuisine();   // tablette : pas de barre du bas
+  document.body.classList.toggle("poste", typeof hygPoste === "function" && hygPoste());
   document.querySelectorAll(".dtabs button").forEach(b => { b.classList.toggle("on", b.dataset.v === cur);
-    b.classList.toggle("opt", b.dataset.v === "cuisine" && !restoOn()); b.hidden = isBarman() || (b.dataset.v === "hyg" && !(typeof hygAllowed === "function" && hygAllowed())); });
-  document.querySelectorAll(".dk.dsvc,.dk.dlink").forEach(b => b.hidden = isBarman() || (b.id === "dSvc" && view === "service"));
+    b.classList.toggle("opt", b.dataset.v === "cuisine" && !restoOn()); b.hidden = isBarman() || hygOnly() || (b.dataset.v === "hyg" && !(typeof hygAllowed === "function" && hygAllowed())); });
+  document.querySelectorAll(".dk.dsvc,.dk.dlink").forEach(b => b.hidden = isBarman() || hygOnly() || (b.id === "dSvc" && view === "service"));
+  if ($("setBtn")) $("setBtn").hidden = typeof hygPoste === "function" && hygPoste();
   const t = document.querySelector("#v-menu > h2"), st = document.querySelector("#v-menu > .sub");
   if (t) t.innerHTML = menuKind === "c" ? `<img src="icons/logo-resto.svg" width="24" height="28" alt="" style="vertical-align:-4px;margin-right:8px">Ma cuisine` : "Ma carte";
   if (st) st.textContent = menuKind === "c" ? "Plats, préparations et ingrédients" : "Touchez un produit pour le modifier";
 }
 function go(v) {
-  if (isBarman() && v !== "hyg") v = "service";
+  if (hygOnly()) v = "hyg";
+  else if (isBarman() && v !== "hyg") v = "service";
   if (v === "cuisine") { menuKind = "c"; v = "menu"; }
   else if (v === "menu" && menuKind === "c") menuKind = "p";
   view = v;
@@ -2210,6 +2217,7 @@ function settingsSheet() {
   const acc = MODE === "cloud"
     ? `<div class="lbl"><span>Équipe</span></div><div class="card list" id="team"><div class="empty">Chargement…</div></div>
        <div class="two"><button class="btn ghost" id="invB">Inviter un barman</button><button class="btn ghost" id="invP">Inviter un associé</button></div>
+       ${typeof hygAllowed === "function" && hygAllowed() ? `<button class="btn ghost" id="invC" style="margin-top:10px">Inviter la cuisine (Hygiène uniquement)</button>` : ""}
        <div class="lbl"><span>Compte</span></div><div class="card list"><div class="row"><div class="grow"><div class="name">${esc(ME.email)}</div><div class="meta">Patron · ${esc(ETAB.nom)}</div></div></div></div>
        ${compteBtns()}
        <button class="btn ghost" id="swEtab">Changer d'établissement ou rejoindre</button><div class="gap"></div>
@@ -2239,7 +2247,7 @@ function settingsSheet() {
       else $("sSave").classList.remove("busy"); };
     if (MODE === "cloud") {
       loadTeam();
-      $("invB").onclick = () => invite("barman"); $("invP").onclick = () => invite("patron");
+      $("invB").onclick = () => invite("barman"); $("invP").onclick = () => invite("patron"); if ($("invC")) $("invC").onclick = () => invite("cuisine");
       $("swEtab").onclick = () => { closeSheet(); showAuth("etab"); };
       $("logout").onclick = logout; compteArm();
     } else {
@@ -2252,7 +2260,7 @@ async function loadTeam() {
   try {
     const rows = await q(sb.from("membres").select("user_id,role,email").eq("etab_id", ETAB.id).order("role"));
     const el = $("team"); if (!el) return;
-    el.innerHTML = rows.map(r => `<div class="row"><div class="grow"><div class="name">${esc(r.email || "Membre")}</div></div><span class="role">${r.role === "patron" ? "Patron" : "Barman"}</span>${r.user_id !== ME.id ? `<button class="mini" style="margin:0 0 0 8px;background:var(--card2);color:var(--bad)" data-u="${esc(r.user_id)}">Retirer</button>` : ""}</div>`).join("");
+    el.innerHTML = rows.map(r => `<div class="row"><div class="grow"><div class="name">${esc(r.email || "Membre")}</div></div><span class="role">${ROLE_NOM(r.role)}</span>${r.user_id !== ME.id ? `<button class="mini" style="margin:0 0 0 8px;background:var(--card2);color:var(--bad)" data-u="${esc(r.user_id)}">Retirer</button>` : ""}</div>`).join("");
     el.querySelectorAll("[data-u]").forEach(b => armBtn(b, "Confirmer", async () => {
       try { await q(sb.from("membres").delete().eq("etab_id", ETAB.id).eq("user_id", b.dataset.u)); toast("Membre retiré"); loadTeam(); } catch (e) { toast(frErr(e)); } }));
   } catch (e) { const el = $("team"); if (el) el.innerHTML = `<div class="empty">${esc(frErr(e))}</div>`; }
@@ -2260,9 +2268,9 @@ async function loadTeam() {
 async function invite(role) {
   try {
     const code = await q(sb.rpc("inviter", {p_etab: ETAB.id, p_role: role}));
-    openSheet(`<h2 class="h">Code d'invitation</h2><div class="sub">À donner à votre ${role === "barman" ? "barman" : "associé"}. Valable 7 jours, une seule fois.</div>
+    openSheet(`<h2 class="h">Code d'invitation</h2><div class="sub">${role === "barman" ? "À donner à votre barman." : role === "cuisine" ? "À donner à votre équipe de cuisine, ou à utiliser sur la tablette de la cuisine." : "À donner à votre associé."} Valable 7 jours, une seule fois.</div>
       <div class="code">${esc(code)}</div>
-      <p class="tip" style="margin:12px 0">Il ouvre <b>${esc(location.host || "dosisbar.com")}</b>, crée son compte, puis choisit « J'ai un code d'invitation ».${role === "barman" ? " Il verra uniquement le mode Service, sans vos prix d'achat ni vos marges." : ""}</p>
+      <p class="tip" style="margin:12px 0">Il ouvre <b>${esc(location.host || "dosisbar.com")}</b>, crée son compte, puis choisit « J'ai un code d'invitation ».${role === "barman" ? " Il verra uniquement le mode Service, sans vos prix d'achat ni vos marges." : role === "cuisine" ? " Il verra uniquement l'onglet Hygiène : relevés de température, livraisons et nettoyage." : ""}</p>
       <button class="btn" id="cpCode">Copier le message</button><div class="gap"></div><button class="btn ghost" id="okCode">Terminé</button>`, () => {
       $("cpCode").onclick = async () => { try { await navigator.clipboard.writeText(`Rejoins ${ETAB.nom} sur Dosis Bar : ouvre ${location.origin + location.pathname}, crée ton compte puis entre le code ${code}`); toast("Message copié ✓"); } catch (e) { toast("Copie impossible ici"); } };
       $("okCode").onclick = closeSheet; });
@@ -2270,7 +2278,7 @@ async function invite(role) {
 }
 function accountSheet() {
   openSheet(`<h2 class="h">Mon compte</h2><div class="sub">${esc(ME.email)}</div>
-    <div class="card list"><div class="row"><div class="grow"><div class="name">${esc(ETAB.nom)}</div><div class="meta">Vous êtes barman : mode Service uniquement</div></div></div></div>
+    <div class="card list"><div class="row"><div class="grow"><div class="name">${esc(ETAB.nom)}</div><div class="meta">${isCuisine() ? "Vous êtes en cuisine : onglet Hygiène uniquement" : "Vous êtes barman : mode Service uniquement"}</div></div></div></div>
     ${compteBtns()}
     <button class="btn ghost" id="swEtab">Changer d'établissement ou rejoindre</button><div class="gap"></div>
     <button class="btn danger" id="logout">Se déconnecter</button>${avisBtns()}${`<div class="center" style="margin-top:18px;font-size:12px;color:var(--mut)"><a href="mentions-legales.html" style="color:var(--mut)">Mentions légales</a> · <a href="confidentialite.html" style="color:var(--mut)">Confidentialité</a> · <a href="conditions.html" style="color:var(--mut)">Conditions</a> · <a href="cgv.html" style="color:var(--mut)">CGV</a></div>`}`, () => {
@@ -2411,7 +2419,7 @@ async function avisList() {
       const rows = await q(sb.rpc("lire_avis"));
       const ic = {aime: "👍", manque: "💡", bloque: "⚠️"};
       $("avL").innerHTML = rows.length ? rows.map(r => `<div class="row avis-row${r.lu ? "" : " neuf"}" data-id="${r.id}"><div class="grow">
-        <div class="meta">${ic[r.humeur] || "💬"} ${esc(new Date(r.cree_le).toLocaleString(LOC(), {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}))} · ${esc(r.etab_nom || "Sans établissement")}${r.role ? " · " + (r.role === "patron" ? "Patron" : "Barman") : ""}</div>
+        <div class="meta">${ic[r.humeur] || "💬"} ${esc(new Date(r.cree_le).toLocaleString(LOC(), {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"}))} · ${esc(r.etab_nom || "Sans établissement")}${r.role ? " · " + ROLE_NOM(r.role) : ""}</div>
         <div class="avis-msg">${esc(r.message)}</div><div class="meta">${esc(r.email || "")}</div></div></div>`).join("")
         : `<div class="empty">Aucun avis pour l'instant.</div>`;
       rows.filter(r => !r.lu).forEach(r => sb.rpc("marquer_avis_lu", {p_id: r.id}));
@@ -2485,7 +2493,7 @@ function showAuth(screen, msg) {
     busy(form, false); if (error) return err(frErr(error)); toast("Mot de passe modifié ✓"); enterCloud(); };
   if (screen === "etab") {
     sb.rpc("mes_etablissements").then(({data}) => { const el = $("aList"); if (!el || !data || !data.length) return;
-      el.innerHTML = `<div class="lbl"><span>Mes établissements</span></div><div class="card list">${data.map(e => `<div class="row tap" data-e="${esc(e.id)}"><div class="grow"><div class="name">${esc(e.nom)}</div></div><span class="role">${e.role === "patron" ? "Patron" : "Barman"}</span></div>`).join("")}</div>`;
+      el.innerHTML = `<div class="lbl"><span>Mes établissements</span></div><div class="card list">${data.map(e => `<div class="row tap" data-e="${esc(e.id)}"><div class="grow"><div class="name">${esc(e.nom)}</div></div><span class="role">${ROLE_NOM(e.role)}</span></div>`).join("")}</div>`;
       el.querySelectorAll("[data-e]").forEach(r => r.onclick = () => { const e = data.find(x => x.id === r.dataset.e); chooseEtab(e); }); });
     form.onsubmit = async ev => { ev.preventDefault(); busy(form, true); err("");
       try {

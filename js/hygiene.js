@@ -30,12 +30,30 @@ function hygRange(eq) {
   return a && b ? `${deg(eq.min)} – ${deg(eq.max)}` : b ? `≤ ${deg(eq.max)}` : a ? `≥ ${deg(eq.min)}` : "";
 }
 // qui signe : prénom mémorisé sur cet appareil (étape 2 : poste tablette avec code)
-const HYG_NOM = "dosis.hygnom";
-function hygWho() { try { return localStorage.getItem(HYG_NOM) || ""; } catch (e) { return ""; } }
+const HYG_NOM = "dosis.hygnom", HYG_POSTE = "dosis.poste";
+let HYG_SIG = null;   // équipier qui signe : {id, prenom, pin, exp} — gardé en mémoire seulement
+function hygWho() { if (HYG_SIG) return HYG_SIG.prenom; try { return localStorage.getItem(HYG_NOM) || ""; } catch (e) { return ""; } }
 function hygSetWho(n) { try { localStorage.setItem(HYG_NOM, n); } catch (e) {} }
+// Tablette verrouillée sur l'onglet Hygiène (pour cet établissement, sur cet appareil)
+function hygPoste() { try { return !!ETAB && localStorage.getItem(HYG_POSTE) === String(ETAB.id || "demo") || (MODE !== "cloud" && localStorage.getItem(HYG_POSTE) === "demo"); } catch (e) { return false; } }
+const hygBoss = () => isPatron() && !hygPoste();   // réglages, retraits : pas depuis la tablette
+const hygEq = () => (S.hygEq || []).filter(x => x.actif !== false);
+const HYG_SIG_MIN = () => hygPoste() ? 2 : 12 * 60;   // tablette : 2 minutes sans activité, téléphone : 12 h
+function hygSigOk() { return HYG_SIG && HYG_SIG.exp > Date.now() && hygEq().some(x => String(x.id) === String(HYG_SIG.id)); }
+function hygSigEnd() { HYG_SIG = null; }
+async function hygEqLoad() {
+  if (!cloud() || !ETAB) { S.hygEq = (S.opts && S.opts.hygEqDemo) || S.hygEq || []; return; }
+  try { S.hygEq = await q(sb.rpc("hyg_equipe_liste", {p_etab: ETAB.id})); } catch (e) { S.hygEq = S.hygEq || []; }
+}
+async function hygPinCheck(id, pin) {   // {ok, prenom} ou {ok:false, err}
+  if (!cloud()) { const x = hygEq().find(e => String(e.id) === String(id)); return x && x.pin === pin ? {ok: true, prenom: x.prenom} : {ok: false, err: "code"}; }
+  return await q(sb.rpc("hyg_verif_code", {p_etab: ETAB.id, p_id: +id, p_pin: pin}));
+}
+const hygPinErr = r => r.err === "bloque" ? TR("Trop d'essais : réessayez dans 5 minutes.") : r.err === "inconnu" ? TR("Cet équipier n'existe plus.") : TR("Code incorrect");
 
 /* ---------- Lecture / écriture ---------- */
 async function hygLoad() {
+  await hygEqLoad();
   if (!cloud() || !ETAB) return;
   const d = new Date(); d.setDate(d.getDate() - 35);
   try {
@@ -45,11 +63,16 @@ async function hygLoad() {
 }
 async function hygAdd(type, data, alerte) { needEdit();
   const rec = {type, le: new Date().toISOString(), par: hygWho(), data, alerte: !!alerte};
-  if (cloud()) {
+  if (HYG_SIG && cloud()) {   // relevé signé par un équipier : le prénom est vérifié par la base avec son code
+    const r = await q(sb.rpc("hyg_enregistrer", {p_etab: ETAB.id, p_id: +HYG_SIG.id, p_pin: HYG_SIG.pin, p_type: type, p_data: data, p_alerte: !!alerte}));
+    if (!r || !r.ok) { hygSigEnd(); throw new Error(hygPinErr(r || {})); }
+    rec.id = r.id; rec.le = r.le; rec.par = r.prenom;
+  } else if (cloud()) {
     const r = await q(sb.from("hygiene").insert({etab_id: ETAB.id, type, par_nom: rec.par || null, data, alerte: !!alerte}).select("id,le").single());
     rec.id = r.id; rec.le = r.le;
   } else rec.id = hygId();
   hygR().unshift(rec);
+  if (HYG_SIG) HYG_SIG.exp = Date.now() + HYG_SIG_MIN() * 6e4;
 }
 async function hygDel(id) { needEdit();
   if (cloud()) await q(sb.from("hygiene").delete().eq("id", id));
@@ -108,7 +131,7 @@ function renderHyg() {
     ${isBarman() ? "" : `<button class="btn" id="hygAbo">Voir les formules</button>`}</div>`; if ($("hygAbo")) $("hygAbo").onclick = aboSheet; return; }
   const c = hygCfg();
   if (!c) { el.innerHTML = `<div class="card"><div class="name">Mettre en route le suivi d'hygiène</div><p class="tip" style="margin:6px 0 12px">Choisissez vos frigos, congélateurs et tâches de nettoyage. Ensuite, vous et votre équipe enregistrez les relevés en deux touches, et le dossier pour le contrôle sanitaire se remplit tout seul.</p>
-    ${isPatron() ? `<button class="btn" id="hygSetup">Commencer</button>` : `<div class="mut">Le patron doit d'abord mettre en route le suivi d'hygiène.</div>`}</div>`;
+    ${hygBoss() ? `<button class="btn" id="hygSetup">Commencer</button>` : `<div class="mut">Le patron doit d'abord mettre en route le suivi d'hygiène.</div>`}</div>`;
     if ($("hygSetup")) $("hygSetup").onclick = hygSetupSheet; return; }
   const d = hygToday();
   const tRows = d.temps.map(x => {
@@ -120,7 +143,9 @@ function renderHyg() {
   const taskRow = x => `<div class="row"><div class="grow"><div class="name">${esc(x.t.n)}</div><div class="meta">${esc(HYG_FREQ[x.t.f] ? HYG_FREQ[x.t.f][0] : "")}${x.last ? " · " + dmy(x.last.le) + (x.last.par ? " · " + esc(x.last.par) : "") : ""}</div></div>
     ${x.due ? `<button class="mini" data-net="${esc(x.t.id)}">Fait</button>` : `<span class="badge b-ok">✓</span>`}</div>`;
   const recs = hygR().filter(r => r.type === "recep").slice(0, 5);
-  el.innerHTML = `
+  const sig = hygEq().length ? (hygSigOk() ? `<div class="card" style="display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:10px"><div class="grow">${TR("Relevés signés par")} <b>${esc(HYG_SIG.prenom)}</b></div><button class="mini" id="hygSigX" style="margin:0">Ce n'est pas moi</button></div>` : "") : "";
+  const poste = hygPoste() ? `<div class="card" style="display:flex;align-items:center;gap:10px;padding:10px 14px;margin-bottom:10px;background:var(--card2)"><div class="grow"><b>📱 ${TR("Poste hygiène")}</b> · ${esc(ETAB ? ETAB.nom || S.bar || "" : S.bar || "")}</div><button class="mini" id="hygPosteX" style="margin:0">Quitter</button></div>` : "";
+  el.innerHTML = `${poste}${sig}
     <div class="lbl"><span>Températures du jour</span><span class="mut">${d.per} relevé${d.per > 1 ? "s" : ""} par jour</span></div>
     <div class="card list">${tRows || `<div class="empty">Aucun équipement. Ajoutez-en dans les réglages d'hygiène.</div>`}</div>
     <div class="lbl"><span>Livraisons</span></div>
@@ -130,20 +155,28 @@ function renderHyg() {
     <div class="lbl"><span>Nettoyage</span></div>
     <div class="card list">${due.map(taskRow).join("")}${done.map(taskRow).join("") || ""}${d.tasks.length ? "" : `<div class="empty">Aucune tâche. Ajoutez-en dans les réglages d'hygiène.</div>`}</div>
     <div class="lbl"><span>Contrôle sanitaire</span></div>
-    <button class="btn" id="hygDossier">📄 Dossier pour le contrôle (PDF)</button>
+    ${hygPoste() ? "" : `<button class="btn" id="hygDossier">📄 Dossier pour le contrôle (PDF)</button>`}
     <button class="btn ghost" id="hygHist" style="margin-top:10px">Historique des relevés</button>
-    ${isPatron() ? `<button class="btn ghost" id="hygCfg" style="margin-top:10px">⚙️ Réglages d'hygiène</button>` : ""}
+    ${hygBoss() ? `<button class="btn ghost" id="hygTeam" style="margin-top:10px">👥 Équipe qui signe les relevés${hygEq().length ? " (" + hygEq().length + ")" : ""}</button>
+    <button class="btn ghost" id="hygPoste" style="margin-top:10px">📱 Mode tablette pour la cuisine</button>
+    <button class="btn ghost" id="hygCfg" style="margin-top:10px">⚙️ Réglages d'hygiène</button>` : ""}
     <p class="tip" style="margin-top:14px">Ces enregistrements font partie de votre plan de maîtrise sanitaire. Ils ne remplacent pas la formation obligatoire à l'hygiène alimentaire.</p>`;
   el.querySelectorAll("[data-eq]").forEach(r => r.onclick = () => hygTempSheet(r.dataset.eq));
   el.querySelectorAll("[data-net]").forEach(b => b.onclick = async e => { e.stopPropagation(); const t = (c.taches || []).find(x => x.id === b.dataset.net);
     if (!await hygAskWho()) return;
     if (await act(() => hygAdd("net", {t: t.id, n: t.n}), "Nettoyage enregistré ✓")) renderHyg(); });
-  $("hygRec").onclick = hygRecSheet; $("hygDossier").onclick = hygDossierSheet; $("hygHist").onclick = hygHistSheet;
+  $("hygRec").onclick = hygRecSheet; if ($("hygDossier")) $("hygDossier").onclick = hygDossierSheet; $("hygHist").onclick = hygHistSheet;
   if ($("hygCfg")) $("hygCfg").onclick = hygSetupSheet;
+  if ($("hygTeam")) $("hygTeam").onclick = hygTeamSheet;
+  if ($("hygPoste")) $("hygPoste").onclick = hygPosteOn;
+  if ($("hygPosteX")) $("hygPosteX").onclick = hygPosteOff;
+  if ($("hygSigX")) $("hygSigX").onclick = () => { hygSigEnd(); renderHyg(); };
 }
 
 // prénom de la personne qui signe (demandé une fois sur cet appareil)
 function hygAskWho() {
+  if (hygEq().length) return hygSigOk() ? Promise.resolve(true) : hygPinSheet();
+  if (hygPoste()) { toast(TR("Le patron doit d'abord ajouter l'équipe dans les réglages d'hygiène.")); return Promise.resolve(false); }
   if (hygWho()) return Promise.resolve(true);
   return new Promise(ok => {
     openSheet(`<h2 class="h">Qui fait les relevés ?</h2><div class="sub">Votre prénom apparaît sur chaque relevé, comme le demande le contrôle sanitaire. Il est gardé sur cet appareil.</div>
@@ -152,6 +185,92 @@ function hygAskWho() {
       $("hwN").focus();
       $("hwOk").onclick = () => { const n = $("hwN").value.trim(); if (!n) return toast("Indiquez votre prénom"); hygSetWho(n); closeSheet(); ok(true); };
     });
+  });
+}
+
+// Choisir son prénom puis taper son code à 4 chiffres
+function hygPinSheet() {
+  return new Promise(done => {
+    let who = null, pin = "", busy = false, fini = false;
+    const end = v => { if (fini) return; fini = true; done(v); };
+    const draw = () => {
+      openSheet(!who ? `<h2 class="h">Qui fait le relevé ?</h2><div class="sub">Touchez votre prénom, puis tapez votre code à 4 chiffres.</div>
+        <div class="hygWho">${hygEq().map(x => `<button class="btn ghost" data-w="${esc(x.id)}">${esc(x.prenom)}</button>`).join("")}</div>`
+      : `<h2 class="h">${esc(who.prenom)}</h2><div class="sub">Votre code à 4 chiffres</div>
+        <div class="hygDots">${[0, 1, 2, 3].map(i => `<span class="${i < pin.length ? "on" : ""}"></span>`).join("")}</div>
+        <div class="hygPad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button data-k="${n}">${n}</button>`).join("")}<button data-k="b" aria-label="Retour">‹</button><button data-k="0">0</button><button data-k="x" aria-label="Effacer">⌫</button></div>`, () => {
+        document.querySelectorAll("[data-w]").forEach(b => b.onclick = () => { who = hygEq().find(x => String(x.id) === b.dataset.w); pin = ""; draw(); });
+        document.querySelectorAll("[data-k]").forEach(b => b.onclick = async () => {
+          if (busy) return; const k = b.dataset.k;
+          if (k === "b") { who = null; pin = ""; return draw(); }
+          if (k === "x") { pin = pin.slice(0, -1); return draw(); }
+          if (pin.length >= 4) return; pin += k; draw();
+          if (pin.length < 4) return;
+          busy = true;
+          try { const r = await hygPinCheck(who.id, pin);
+            if (r && r.ok) { HYG_SIG = {id: who.id, prenom: r.prenom, pin, exp: Date.now() + HYG_SIG_MIN() * 6e4}; closeSheet(); end(true); renderHyg(); return; }
+            toast(hygPinErr(r || {})); pin = ""; busy = false; draw();
+          } catch (e) { busy = false; pin = ""; toast(frErr(e)); draw(); }
+        });
+      });
+    };
+    draw();
+  });
+}
+
+/* ---------- Équipe qui signe (patron) ---------- */
+function hygTeamSheet() {
+  const all = S.hygEq || [];
+  openSheet(`<h2 class="h">Équipe qui signe les relevés</h2><div class="sub">Chaque personne choisit son prénom et tape son code à 4 chiffres. Le contrôle sanitaire voit qui a fait chaque relevé.</div>
+    <div class="card list">${all.map(x => `<div class="row"><div class="grow"><div class="name">${esc(x.prenom)}</div>${x.actif === false ? `<div class="meta">${TR("Désactivé")}</div>` : ""}</div>
+      <button class="mini" data-tp="${esc(x.id)}" style="margin:0 6px 0 0">Nouveau code</button><button class="mini" data-tr="${esc(x.id)}" style="margin:0;background:var(--badT);color:var(--bad)">Retirer</button></div>`).join("") || `<div class="empty">Personne pour l'instant.</div>`}</div>
+    <div class="lbl"><span>Ajouter une personne</span></div>
+    <div class="field" style="display:grid;grid-template-columns:1fr 110px;gap:8px"><input id="htN" maxlength="40" placeholder="Prénom" aria-label="Prénom" autocomplete="off"><input id="htP" inputmode="numeric" maxlength="4" placeholder="Code" aria-label="Code à 4 chiffres" autocomplete="off" style="letter-spacing:4px"></div>
+    <button class="btn" id="htAdd">Ajouter</button>
+    <p class="tip" style="margin-top:12px">Donnez son code à chaque personne de vive voix. Après 5 codes faux, le prénom est bloqué 5 minutes.</p>`, () => {
+    const pinOk = v => /^[0-9]{4}$/.test(v);
+    $("htAdd").onclick = async () => {
+      const n = $("htN").value.trim(), p = $("htP").value.trim();
+      if (!n) return toast(TR("Indiquez le prénom")); if (!pinOk(p)) return toast(TR("Le code doit faire 4 chiffres"));
+      if (await act(() => hygTeamSave(null, n, p), TR("Ajouté ✓"))) hygTeamSheet(); };
+    document.querySelectorAll("[data-tp]").forEach(b => b.onclick = () => { const x = all.find(e => String(e.id) === b.dataset.tp);
+      openSheet(`<h2 class="h">${esc(x ? x.prenom : "")}</h2><div class="sub">Nouveau code à 4 chiffres</div>
+        <div class="field"><input id="htP2" inputmode="numeric" maxlength="4" autocomplete="off" aria-label="Code à 4 chiffres" style="letter-spacing:6px;font-size:22px;text-align:center"></div>
+        <button class="btn" id="htOk">Changer le code</button><div class="gap"></div><button class="btn ghost" id="htBack">Retour</button>`, () => {
+        $("htP2").focus(); $("htBack").onclick = hygTeamSheet;
+        $("htOk").onclick = async () => { const p = $("htP2").value.trim(); if (!pinOk(p)) return toast(TR("Le code doit faire 4 chiffres"));
+          if (await act(() => hygTeamSave(b.dataset.tp, null, p), TR("Code changé ✓"))) hygTeamSheet(); }; }); });
+    document.querySelectorAll("[data-tr]").forEach(b => armBtn(b, "Confirmer", async () => { if (await act(() => hygTeamDel(b.dataset.tr), TR("Retiré"))) hygTeamSheet(); }));
+  });
+}
+async function hygTeamSave(id, prenom, pin) { needEdit();
+  if (cloud()) await q(sb.rpc("hyg_equipe_enregistrer", {p_etab: ETAB.id, p_id: id == null ? null : +id, p_prenom: prenom, p_pin: pin, p_actif: true}));
+  else { const L = (S.opts.hygEqDemo = S.opts.hygEqDemo || []); if (id == null) L.push({id: hygId(), prenom, pin, actif: true}); else { const x = L.find(e => String(e.id) === String(id)); if (x && pin) x.pin = pin; } save(); }
+  await hygEqLoad(); hygSigEnd();
+}
+async function hygTeamDel(id) { needEdit();
+  if (cloud()) await q(sb.rpc("hyg_equipe_retirer", {p_etab: ETAB.id, p_id: +id}));
+  else { S.opts.hygEqDemo = (S.opts.hygEqDemo || []).filter(e => String(e.id) !== String(id)); save(); }
+  await hygEqLoad(); hygSigEnd();
+}
+
+/* ---------- Mode tablette (poste hygiène) ---------- */
+function hygPosteOn() {
+  if (!hygEq().length) { toast(TR("Ajoutez d'abord l'équipe qui signe les relevés.")); return hygTeamSheet(); }
+  openSheet(`<h2 class="h">Mode tablette</h2><div class="sub">Cet appareil n'affichera plus que l'onglet Hygiène. Chaque relevé est signé avec un prénom et un code à 4 chiffres. Pour en sortir, il faudra le mot de passe du compte.</div>
+    <button class="btn" id="hpGo">Verrouiller cet appareil sur l'Hygiène</button>`, () => {
+    $("hpGo").onclick = () => { try { localStorage.setItem(HYG_POSTE, String(cloud() ? ETAB.id : "demo")); } catch (e) {} hygSigEnd(); closeSheet(); go("hyg"); toast(TR("Mode tablette activé")); };
+  });
+}
+function hygPosteOff() {
+  openSheet(`<h2 class="h">Quitter le mode tablette</h2><div class="sub">${cloud() ? esc(TR("Mot de passe du compte")) + " " + esc(ME && ME.email || "") : esc(TR("Version d'essai : aucun mot de passe."))}</div>
+    ${cloud() ? `<div class="field"><input id="hpPw" type="password" autocomplete="current-password" aria-label="Mot de passe"></div>` : ""}
+    <button class="btn" id="hpOff">Quitter le mode tablette</button>`, () => {
+    $("hpOff").onclick = async () => {
+      if (cloud()) { const pw = $("hpPw").value; if (!pw) return toast(TR("Mot de passe du compte"));
+        const {error} = await sb.auth.signInWithPassword({email: ME.email, password: pw}); if (error) return toast(TR("Mot de passe incorrect")); }
+      try { localStorage.removeItem(HYG_POSTE); } catch (e) {} hygSigEnd(); closeSheet(); go(isBarman() ? "hyg" : "home"); toast(TR("Mode tablette désactivé"));
+    };
   });
 }
 
@@ -271,7 +390,7 @@ function hygHistSheet() {
   const list = hygR().slice(0, 120);
   openSheet(`<h2 class="h">Historique des relevés</h2><div class="sub">Les 35 derniers jours. Le dossier PDF couvre jusqu'à 6 mois.</div>
     <div class="card list">${list.map(r => `<div class="row"><div class="grow"><div class="name" style="font-size:14px">${esc(hygLine(r))}</div><div class="meta">${esc(HYG_TYPES[r.type] || r.type)} · ${dmy(r.le)} ${hhmm(r.le)}${r.par ? " · " + esc(r.par) : ""}</div></div>
-      ${r.alerte ? `<span class="badge b-bad">Alerte</span>` : ""}${isPatron() ? `<button class="mini" data-hdel="${esc(r.id)}" style="background:var(--badT);color:var(--bad)">Retirer</button>` : ""}</div>`).join("") || `<div class="empty">Aucun relevé pour l'instant.</div>`}</div>`, () => {
+      ${r.alerte ? `<span class="badge b-bad">Alerte</span>` : ""}${hygBoss() ? `<button class="mini" data-hdel="${esc(r.id)}" style="background:var(--badT);color:var(--bad)">Retirer</button>` : ""}</div>`).join("") || `<div class="empty">Aucun relevé pour l'instant.</div>`}</div>`, () => {
     document.querySelectorAll("[data-hdel]").forEach(b => armBtn(b, "Confirmer", async () => { if (await act(() => hygDel(b.dataset.hdel), "Relevé retiré")) hygHistSheet(); }));
   });
 }
