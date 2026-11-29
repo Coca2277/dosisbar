@@ -16,7 +16,13 @@ const HYG_TASKS_DEF = [["Plans de travail et ustensiles", "j"], ["Sols de la cui
 const HYG_FREQ = {j: ["Chaque jour", 1], s: ["Chaque semaine", 7], m: ["Chaque mois", 30]};
 const HYG_ACTIONS = ["Thermostat réglé, contrôle refait plus tard", "Produits déplacés dans un autre froid", "Produits jetés", "Technicien appelé", "Autre"];
 
+const HYG_HUILE_MAX = 25;   // % de composés polaires au-delà duquel l'huile est impropre (décret n° 2008-184)
+const HYG_HUILE_DEC = {garde: "Huile gardée", filtre: "Huile filtrée", change: "Huile changée"};
+const HYG_REF_MIN = 120;   // refroidissement : de 63 °C à moins de 10 °C en moins de 2 heures
+const HYG_REF_ACT = ["Produit jeté", "Produit servi tout de suite", "Autre"];
+const HYG_FORM = ["Formation hygiène alimentaire (14 h)", "Formation interne", "Autre formation"];
 const hygCfg = () => (S.opts && S.opts.hyg) || null;
+const dur = m => { m = Math.max(0, Math.round(m)); const h = Math.floor(m / 60); return h ? `${h} h ${String(m % 60).padStart(2, "0")}` : `${m} min`; };
 const hygR = () => S.hygR || (S.hygR = []);
 const hygId = () => "h" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
 const dayKey = d => { const x = new Date(d); return x.getFullYear() + "-" + (x.getMonth() + 1) + "-" + x.getDate(); };
@@ -40,7 +46,7 @@ const hygBoss = () => isPatron() && !hygPoste();   // réglages, retraits : pas 
 const hygEq = () => (S.hygEq || []).filter(x => x.actif !== false);
 const HYG_SIG_MIN = () => hygPoste() ? 2 : 12 * 60;   // tablette : 2 minutes sans activité, téléphone : 12 h
 function hygSigOk() { return HYG_SIG && HYG_SIG.exp > Date.now() && hygEq().some(x => String(x.id) === String(HYG_SIG.id)); }
-function hygSigEnd() { HYG_SIG = null; }
+function hygSigEnd() { HYG_SIG = null; if (typeof HYG_PAT !== "undefined") HYG_PAT = false; }
 async function hygEqLoad() {
   if (!cloud() || !ETAB) { S.hygEq = (S.opts && S.opts.hygEqDemo) || S.hygEq || []; return; }
   try { S.hygEq = await q(sb.rpc("hyg_equipe_liste", {p_etab: ETAB.id})); } catch (e) { S.hygEq = S.hygEq || []; }
@@ -59,6 +65,8 @@ async function hygLoad() {
   try {
     const r = await q(sb.from("hygiene").select("id,type,le,par_nom,data,alerte").eq("etab_id", ETAB.id).gte("le", d.toISOString()).order("le", {ascending: false}).limit(2000));
     S.hygR = r.map(x => ({id: x.id, type: x.type, le: x.le, par: x.par_nom || "", data: x.data || {}, alerte: x.alerte}));
+    const reg = await q(sb.from("hygiene").select("id,type,le,par_nom,data,alerte").eq("etab_id", ETAB.id).in("type", ["formation", "nuisible"]).lt("le", d.toISOString()).order("le", {ascending: false}).limit(300));
+    S.hygR = S.hygR.concat(reg.map(x => ({id: x.id, type: x.type, le: x.le, par: x.par_nom || "", data: x.data || {}, alerte: x.alerte})));
   } catch (e) { S.hygR = S.hygR || []; }
 }
 async function hygAdd(type, data, alerte) { needEdit();
@@ -109,7 +117,7 @@ function hygToday() {
     const due = !last || (t.f === "j" ? !isToday(last.le) : (Date.now() - new Date(last.le)) / 864e5 >= days - 0.5);
     return {t, last, due};
   });
-  const alertes = recs.filter(r => r.alerte && isToday(r.le)).length;
+  const alertes = recs.filter(r => r.alerte && isToday(r.le)).length + hygRefOpen().filter(r => Date.now() - new Date(r.data.t0) > HYG_REF_MIN * 6e4).length;
   return {per, temps, tasks, alertes, tTodo: temps.reduce((a, x) => a + x.todo, 0), nTodo: tasks.filter(x => x.due && x.t.f === "j").length};
 }
 function hygHomeCard() {   // carte sur l'accueil du patron
@@ -152,8 +160,11 @@ function renderHyg() {
     <div class="card list">${recs.map(r => `<div class="row"><div class="grow"><div class="name">${esc(r.data.prod || r.data.cat || "Livraison")}</div><div class="meta">${dmy(r.le)} ${hhmm(r.le)}${r.data.four ? " · " + esc(r.data.four) : ""}${r.par ? " · " + esc(r.par) : ""}</div></div>
       <div style="text-align:right">${r.data.v != null && r.data.v !== "" ? `<div>${deg(r.data.v)}</div>` : ""}<span class="badge ${r.data.ok === false ? "b-bad" : "b-ok"}">${r.data.ok === false ? "Refusée" : "Acceptée"}</span></div></div>`).join("") || `<div class="empty">Aucune livraison contrôlée ces derniers jours.</div>`}</div>
     <button class="btn ghost" id="hygRec" style="margin-top:10px">🚚 Contrôler une livraison</button>
+    ${hygHuileBlock(c)}
+    ${hygRefBlock()}
     <div class="lbl"><span>Nettoyage</span></div>
     <div class="card list">${due.map(taskRow).join("")}${done.map(taskRow).join("") || ""}${d.tasks.length ? "" : `<div class="empty">Aucune tâche. Ajoutez-en dans les réglages d'hygiène.</div>`}</div>
+    ${hygRegBlock()}
     <div class="lbl"><span>Contrôle sanitaire</span></div>
     ${hygPoste() ? "" : `<button class="btn" id="hygDossier">📄 Dossier pour le contrôle (PDF)</button>`}
     <button class="btn ghost" id="hygHist" style="margin-top:10px">Historique des relevés</button>
@@ -171,11 +182,17 @@ function renderHyg() {
   if ($("hygPoste")) $("hygPoste").onclick = hygPosteOn;
   if ($("hygPosteX")) $("hygPosteX").onclick = hygPosteOff;
   if ($("hygSigX")) $("hygSigX").onclick = () => { hygSigEnd(); renderHyg(); };
+  el.querySelectorAll("[data-frit]").forEach(b => b.onclick = () => hygHuileSheet(b.dataset.frit));
+  el.querySelectorAll("[data-refin]").forEach(b => b.onclick = () => hygRefEnd(b.dataset.refin));
+  if ($("hygRefGo")) $("hygRefGo").onclick = hygRefStart;
+  el.querySelectorAll("[data-reg]").forEach(b => b.onclick = () => hygRegSheet(b.dataset.reg));
+  hygTick();
 }
 
 // prénom de la personne qui signe (demandé une fois sur cet appareil)
+let HYG_PAT = false;   // le patron signe sous son propre prénom sur son appareil
 function hygAskWho() {
-  if (hygEq().length) return hygSigOk() ? Promise.resolve(true) : hygPinSheet();
+  if (hygEq().length && !(hygBoss() && HYG_PAT)) return hygSigOk() ? Promise.resolve(true) : hygPinSheet();
   if (hygPoste()) { toast(TR("Le patron doit d'abord ajouter l'équipe dans les réglages d'hygiène.")); return Promise.resolve(false); }
   if (hygWho()) return Promise.resolve(true);
   return new Promise(ok => {
@@ -195,11 +212,13 @@ function hygPinSheet() {
     const end = v => { if (fini) return; fini = true; done(v); };
     const draw = () => {
       openSheet(!who ? `<h2 class="h">Qui fait le relevé ?</h2><div class="sub">Touchez votre prénom, puis tapez votre code à 4 chiffres.</div>
-        <div class="hygWho">${hygEq().map(x => `<button class="btn ghost" data-w="${esc(x.id)}">${esc(x.prenom)}</button>`).join("")}</div>`
+        <div class="hygWho">${hygEq().map(x => `<button class="btn ghost" data-w="${esc(x.id)}">${esc(x.prenom)}</button>`).join("")}</div>
+        ${hygBoss() ? `<button class="link" id="hwPat" style="margin-top:14px">Je suis le patron : signer sous mon prénom</button>` : ""}`
       : `<h2 class="h">${esc(who.prenom)}</h2><div class="sub">Votre code à 4 chiffres</div>
         <div class="hygDots">${[0, 1, 2, 3].map(i => `<span class="${i < pin.length ? "on" : ""}"></span>`).join("")}</div>
         <div class="hygPad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button data-k="${n}">${n}</button>`).join("")}<button data-k="b" aria-label="Retour">‹</button><button data-k="0">0</button><button data-k="x" aria-label="Effacer">⌫</button></div>`, () => {
         document.querySelectorAll("[data-w]").forEach(b => b.onclick = () => { who = hygEq().find(x => String(x.id) === b.dataset.w); pin = ""; draw(); });
+        if ($("hwPat")) $("hwPat").onclick = async () => { HYG_PAT = true; HYG_SIG = null; closeSheet(); end(await hygAskWho()); };
         document.querySelectorAll("[data-k]").forEach(b => b.onclick = async () => {
           if (busy) return; const k = b.dataset.k;
           if (k === "b") { who = null; pin = ""; return draw(); }
@@ -345,6 +364,7 @@ function hygSetupSheet() {
   let eq = c0 ? (c0.eq || []).map(x => ({...x})) : HYG_EQ_DEF.map(([n, t]) => ({id: hygId(), n: TR(n), t, min: HYG_EQ_T[t][1], max: HYG_EQ_T[t][2]}));
   let ta = c0 ? (c0.taches || []).map(x => ({...x})) : HYG_TASKS_DEF.map(([n, f]) => ({id: hygId(), n: TR(n), f}));
   let per = c0 ? num(c0.parJour) || 2 : 2;
+  let fr = c0 ? (c0.frit || []).map(x => ({...x})) : [{id: hygId(), n: TR("Friteuse")}];
   const draw = () => {
     openSheet(`<h2 class="h">Réglages d'hygiène</h2><div class="sub">Les températures proposées suivent la réglementation française. Adaptez-les à vos produits si leur étiquette est plus stricte.</div>
       <div class="lbl"><span>Frigos, congélateurs, maintien au chaud</span></div>
@@ -353,6 +373,9 @@ function hygSetupSheet() {
         <input data-emin="${i}" inputmode="decimal" value="${e.min ?? ""}" placeholder="min °C" aria-label="min °C"><input data-emax="${i}" inputmode="decimal" value="${e.max ?? ""}" placeholder="max °C" aria-label="max °C"></div></div>`).join("")}
       <button class="btn ghost" id="hsEq" style="margin-top:8px">+ Ajouter un équipement</button>
       <div class="field" style="margin-top:12px"><label for="hsP">Relevés de température par jour</label><select id="hsP">${opts([[1, "1 (le matin)"], [2, "2 (matin et soir)"], [3, "3"]], per)}</select></div>
+      <div class="lbl"><span>Friteuses</span></div>
+      ${fr.map((f, i) => `<div class="field" style="display:grid;grid-template-columns:1fr auto;gap:8px;align-items:center;margin-bottom:8px"><input data-fn="${i}" value="${esc(f.n)}" maxlength="50" aria-label="Friteuse"><button class="mini" data-fdel="${i}" style="background:var(--badT);color:var(--bad);margin:0" aria-label="Retirer">✕</button></div>`).join("") || `<div class="mut" style="margin-bottom:8px">Aucune friteuse.</div>`}
+      <button class="btn ghost" id="hsFr" style="margin-top:0">+ Ajouter une friteuse</button>
       <div class="lbl"><span>Plan de nettoyage</span></div>
       ${ta.map((t, i) => `<div class="field" style="display:grid;grid-template-columns:1fr 130px auto;gap:8px;align-items:center;margin-bottom:8px"><input data-tn="${i}" value="${esc(t.n)}" maxlength="60" aria-label="Tâche"><select data-tf="${i}">${opts(Object.entries(HYG_FREQ).map(([k, v]) => [k, v[0]]), t.f)}</select>
         <button class="mini" data-tdel="${i}" style="background:var(--badT);color:var(--bad);margin:0" aria-label="Retirer">✕</button></div>`).join("")}
@@ -364,17 +387,159 @@ function hygSetupSheet() {
           e.min = mn === "" ? null : num(mn); e.max = mx === "" ? null : num(mx); });
         ta.forEach((t, i) => { t.n = document.querySelector(`[data-tn="${i}"]`).value.trim() || t.n; t.f = document.querySelector(`[data-tf="${i}"]`).value; });
         per = num($("hsP").value) || 2;
+        fr.forEach((f, i) => { f.n = document.querySelector(`[data-fn="${i}"]`).value.trim() || f.n; });
       };
+      document.querySelectorAll("[data-fdel]").forEach(b => b.onclick = () => { read(); fr.splice(+b.dataset.fdel, 1); draw(); });
+      $("hsFr").onclick = () => { read(); fr.push({id: hygId(), n: TR("Friteuse") + (fr.length ? " " + (fr.length + 1) : "")}); draw(); };
       document.querySelectorAll("[data-et]").forEach(s => s.onchange = () => { read(); const e = eq[+s.dataset.et]; e.min = HYG_EQ_T[e.t][1]; e.max = HYG_EQ_T[e.t][2]; draw(); });
       document.querySelectorAll("[data-edel]").forEach(b => b.onclick = () => { read(); eq.splice(+b.dataset.edel, 1); draw(); });
       document.querySelectorAll("[data-tdel]").forEach(b => b.onclick = () => { read(); ta.splice(+b.dataset.tdel, 1); draw(); });
       $("hsEq").onclick = () => { read(); eq.push({id: hygId(), n: TR("Réfrigérateur"), t: "pos", min: 0, max: 3}); draw(); };
       $("hsTa").onclick = () => { read(); ta.push({id: hygId(), n: TR("Nouvelle tâche"), f: "j"}); draw(); };
       $("hsSave").onclick = async () => { read();
-        if (await act(() => hygSaveCfg({eq: eq.filter(e => e.n), taches: ta.filter(t => t.n), parJour: per}), "Réglages d'hygiène enregistrés ✓")) { closeSheet(); go("hyg"); } };
+        if (await act(() => hygSaveCfg({eq: eq.filter(e => e.n), taches: ta.filter(t => t.n), parJour: per, frit: fr.filter(f => f.n)}), "Réglages d'hygiène enregistrés ✓")) { closeSheet(); go("hyg"); } };
     });
   };
   draw();
+}
+
+/* ---------- Huile de friture ---------- */
+function hygHuileBlock(c) {
+  const fr = c.frit || []; if (!fr.length) return "";
+  const rows = fr.map(f => {
+    const L = hygR().filter(r => r.type === "huile" && r.data.f === f.id), last = L[0], ch = L.find(r => r.data.dec === "change");
+    const pc = last && last.data.pc != null && last.data.pc !== "" ? num(last.data.pc) : null;
+    const cl = pc == null ? "" : pc >= HYG_HUILE_MAX ? "b-bad" : pc >= 20 ? "b-warn" : "b-ok";
+    return `<div class="row"><div class="grow"><div class="name">${esc(f.n)}</div><div class="meta">${last ? TR("Dernier test") + " : " + dmy(last.le) + (last.par ? " · " + esc(last.par) : "") : TR("Pas encore testée")}${ch ? " · " + TR("changée le") + " " + dmy(ch.le) : ""}</div></div>
+      ${pc != null ? `<span class="badge ${cl}" style="margin-right:8px">${pc} %</span>` : ""}<button class="mini" data-frit="${esc(f.id)}" style="margin:0">Tester</button></div>`; }).join("");
+  return `<div class="lbl"><span>Huile de friture</span><span class="mut">25 % max.</span></div><div class="card list">${rows}</div>`;
+}
+async function hygHuileSheet(fid) {
+  const c = hygCfg(), f = (c.frit || []).find(x => x.id === fid); if (!f) return;
+  if (!await hygAskWho()) return;
+  let dec = "garde";
+  openSheet(`<h2 class="h">${esc(f.n)}</h2><div class="sub">Au-delà de 25 % de composés polaires, l'huile est impropre à la consommation et doit être changée (décret n° 2008-184).</div>
+    <div class="field"><label for="hhP">Composés polaires (%)</label><input id="hhP" inputmode="decimal" style="font-size:28px;text-align:center" placeholder="18"><small class="mut">Lu sur le testeur ou la bandelette. Laissez vide si vous n'avez pas de testeur.</small></div>
+    <label class="sw" style="margin:6px 0 10px"><input type="checkbox" id="hhA" checked><span><b>Aspect normal</b><small>Ni trop foncée, ni odeur âcre, ni fumée, ni mousse</small></span></label>
+    <div class="seg" id="hhD">${Object.entries(HYG_HUILE_DEC).map(([k, v]) => `<button data-v="${k}" class="${k === dec ? "on" : ""}">${{garde: "Gardée", filtre: "Filtrée", change: "Changée"}[k]}</button>`).join("")}</div>
+    <div id="hhW" class="card" hidden style="border-color:var(--bad);margin-top:10px"><div class="name" style="color:var(--bad)" id="hhWt"></div></div>
+    <button class="btn" id="hhOk" style="margin-top:12px">Enregistrer</button>`, () => {
+    const segs = $("hhD").querySelectorAll("button");
+    const check = () => {
+      const v = $("hhP").value.trim(), pc = v === "" ? null : num(v), w = [];
+      if (pc != null && pc > HYG_HUILE_MAX && dec !== "change") w.push(TR("Plus de 25 % : l'huile doit être changée."));
+      else if (!$("hhA").checked && dec !== "change") w.push(TR("Aspect anormal : pensez à changer l'huile."));
+      $("hhW").hidden = !w.length; $("hhWt").textContent = w.join(" "); return pc;
+    };
+    segs.forEach(b => b.onclick = () => { dec = b.dataset.v; segs.forEach(x => x.classList.toggle("on", x === b)); check(); });
+    $("hhP").oninput = check; $("hhA").onchange = check;
+    $("hhOk").onclick = async () => {
+      const pc = check(); if (pc != null && (!isFinite(pc) || pc < 0 || pc > 60)) return toast(TR("Indiquez un pourcentage entre 0 et 60"));
+      if (pc != null && pc > HYG_HUILE_MAX && dec !== "change") return toast(TR("Plus de 25 % : l'huile doit être changée."));
+      const aspect = $("hhA").checked, data = {f: f.id, n: f.n, pc, aspect, dec};
+      if (await act(() => hygAdd("huile", data, (pc != null && pc > HYG_HUILE_MAX) || !aspect), dec === "change" ? TR("Changement d'huile enregistré ✓") : TR("Test d'huile enregistré ✓"))) { closeSheet(); renderHyg(); }
+    };
+  });
+}
+
+/* ---------- Refroidissement rapide ---------- */
+const hygRefOpen = () => { const R = hygR().filter(r => r.type === "refroid"), done = new Set(R.filter(r => r.data.etape === "fin").map(r => String(r.data.ref)));
+  return R.filter(r => r.data.etape === "debut" && !done.has(String(r.id)) && Date.now() - new Date(r.data.t0 || r.le) < 864e5); };
+function hygRefBlock() {
+  const L = hygRefOpen();
+  const rows = L.map(r => `<div class="row"><div class="grow"><div class="name">${esc(r.data.prod)}</div><div class="meta">${TR("Début")} ${hhmm(r.data.t0)} · ${deg(r.data.v)}${r.par ? " · " + esc(r.par) : ""}</div></div>
+    <span class="badge" data-t0="${esc(r.data.t0)}" style="margin-right:8px"></span><button class="mini" data-refin="${esc(r.id)}" style="margin:0">Terminer</button></div>`).join("");
+  return `<div class="lbl"><span>Refroidissement rapide</span><span class="mut">63 °C → 10 °C en 2 h</span></div>
+    ${rows ? `<div class="card list">${rows}</div>` : ""}<button class="btn ghost" id="hygRefGo" style="margin-top:${rows ? 10 : 0}px">❄️ Démarrer un refroidissement</button>`;
+}
+let hygTimer = null;
+function hygTick() {   // met à jour les minuteurs de refroidissement sans redessiner la page
+  clearInterval(hygTimer);
+  const upd = () => { const els = document.querySelectorAll("#hygBody [data-t0]"); if (!els.length || view !== "hyg") { clearInterval(hygTimer); return; }
+    els.forEach(e => { const m = (Date.now() - new Date(e.dataset.t0)) / 6e4, left = HYG_REF_MIN - m;
+      e.textContent = left > 0 ? TR("reste") + " " + dur(left) : TR("dépassé de") + " " + dur(-left);
+      e.className = "badge " + (left <= 0 ? "b-bad" : left < 30 ? "b-warn" : "b-ok"); }); };
+  upd(); hygTimer = setInterval(upd, 30000);
+}
+const hhmmVal = d => { const x = new Date(d); return String(x.getHours()).padStart(2, "0") + ":" + String(x.getMinutes()).padStart(2, "0"); };
+async function hygRefStart() {
+  if (!await hygAskWho()) return;
+  openSheet(`<h2 class="h">Démarrer un refroidissement</h2><div class="sub">À la sortie de cuisson, avant de mettre en cellule ou au froid. Le produit doit passer sous 10 °C à cœur en moins de 2 heures.</div>
+    <div class="field"><label for="hfP">Produit</label><input id="hfP" maxlength="80" placeholder="Ex. : sauce bolognaise, riz, blanquette"></div>
+    <div class="field" style="display:grid;grid-template-columns:1fr 1fr;gap:8px"><div><label for="hfV">Température à cœur (°C)</label><input id="hfV" inputmode="decimal" placeholder="70"></div><div><label for="hfT">Heure de début</label><input id="hfT" type="time" value="${hhmmVal(new Date())}"></div></div>
+    <button class="btn" id="hfOk">Démarrer</button>`, () => {
+    $("hfP").focus();
+    $("hfOk").onclick = async () => {
+      const prod = $("hfP").value.trim(), v = $("hfV").value.trim(); if (!prod) return toast(TR("Indiquez le produit")); if (!v) return toast(TR("Indiquez la température"));
+      const [h, m] = ($("hfT").value || hhmmVal(new Date())).split(":").map(Number), t0 = new Date(); t0.setHours(h, m, 0, 0); if (t0 > new Date()) t0.setDate(t0.getDate() - 1);
+      if (await act(() => hygAdd("refroid", {etape: "debut", prod, v: num(v), t0: t0.toISOString()}, false), TR("Refroidissement démarré ✓"))) { closeSheet(); renderHyg(); }
+    };
+  });
+}
+async function hygRefEnd(id) {
+  const d = hygR().find(r => String(r.id) === String(id)); if (!d) return;
+  if (!await hygAskWho()) return;
+  openSheet(`<h2 class="h">${esc(d.data.prod)}</h2><div class="sub">${TR("Début")} ${hhmm(d.data.t0)} · ${deg(d.data.v)}. Mesurez la température à cœur maintenant.</div>
+    <div class="field"><label for="heV">Température à cœur (°C)</label><input id="heV" inputmode="decimal" style="font-size:28px;text-align:center" placeholder="8"></div>
+    <div id="heW" hidden><div class="card" style="border-color:var(--bad)"><div class="name" style="color:var(--bad)" id="heWt"></div><div class="meta" style="white-space:normal">Notez ce que vous avez fait du produit.</div>
+      <div class="field" style="margin-top:10px"><label for="heA">Action</label><select id="heA">${opts(HYG_REF_ACT.map(a => [a, a]), "")}</select></div>
+      <div class="field"><label for="heN">Précision (facultatif)</label><input id="heN" maxlength="160"></div></div></div>
+    <button class="btn" id="heOk">Enregistrer la fin</button>`, () => {
+    const mins = () => (Date.now() - new Date(d.data.t0)) / 6e4;
+    const check = () => { const v = $("heV").value.trim(), w = [];
+      if (v && num(v) >= 10) w.push(TR("Encore 10 °C ou plus à cœur")); if (mins() > HYG_REF_MIN) w.push(TR("Plus de 2 heures") + " (" + dur(mins()) + ")");
+      $("heW").hidden = !w.length; $("heWt").textContent = w.join(" · "); return w.length === 0; };
+    $("heV").oninput = check; $("heV").focus(); check();
+    $("heOk").onclick = async () => {
+      const v = $("heV").value.trim(); if (!v || !isFinite(parseFloat(v.replace(",", ".")))) return toast(TR("Indiquez la température"));
+      const ok = check(), data = {etape: "fin", ref: d.id, prod: d.data.prod, v0: d.data.v, t0: d.data.t0, v: num(v), min: Math.round(mins())};
+      if (!ok) { data.action = $("heA").value; data.note = $("heN").value.trim(); }
+      if (await act(() => hygAdd("refroid", data, !ok), ok ? TR("Refroidissement conforme ✓") : TR("Enregistré avec son action"))) { closeSheet(); renderHyg(); }
+    };
+  });
+}
+
+/* ---------- Registres : formation, nuisibles, non-conformités ---------- */
+function hygRegBlock() {
+  const R = hygR(), F = R.filter(r => r.type === "formation"), NU = R.filter(r => r.type === "nuisible"), NC = R.filter(r => r.type === "nc");
+  const f14 = F.some(r => /14 h/.test(r.data.titre || ""));
+  const row = (k, name, meta, badge) => `<div class="row tap" data-reg="${k}"><div class="grow"><div class="name">${name}</div><div class="meta" style="white-space:normal">${meta}</div></div>${badge || ""}<div class="mut">＋</div></div>`;
+  return `<div class="lbl"><span>Registres</span></div><div class="card list">
+    ${row("formation", TR("Formation à l'hygiène"), F.length ? `${F.length} ${TR(F.length > 1 ? "attestations" : "attestation")} · ${esc(F.slice(0, 3).map(r => r.data.qui).filter(Boolean).join(", "))}` : TR("Au moins une personne formée (14 h) est obligatoire en restauration commerciale."), f14 ? `<span class="badge b-ok" style="margin-right:8px">✓</span>` : `<span class="badge b-warn" style="margin-right:8px">${TR("À ajouter")}</span>`)}
+    ${row("nuisible", TR("Lutte contre les nuisibles"), NU.length ? `${TR("Dernière visite")} : ${dmy(NU[0].data.date || NU[0].le)}${NU[0].data.soc ? " · " + esc(NU[0].data.soc) : ""}` : TR("Visites de la société de dératisation et désinsectisation."), NU.some(r => r.data.traces && Date.now() - new Date(r.le) < 30 * 864e5) ? `<span class="badge b-bad" style="margin-right:8px">${TR("Traces")}</span>` : "")}
+    ${row("nc", TR("Non-conformités"), NC.length ? `${NC.length} ${TR(NC.length > 1 ? "enregistrées ces 35 derniers jours" : "enregistrée ces 35 derniers jours")}` : TR("Un problème constaté et ce que vous avez fait : panne, produit douteux, plainte…"), "")}
+  </div>`;
+}
+async function hygRegSheet(kind) {
+  if (!await hygAskWho()) return;
+  const today = new Date().toISOString().slice(0, 10);
+  const body = kind === "formation" ? `<h2 class="h">Formation à l'hygiène</h2><div class="sub">Gardez la trace des formations et la photo de chaque attestation.</div>
+      <div class="field"><label for="hgQ">Personne formée</label><input id="hgQ" maxlength="60"></div>
+      <div class="field"><label for="hgT">Formation</label><select id="hgT">${opts(HYG_FORM.map(x => [x, x]), HYG_FORM[0])}</select></div>
+      <div class="field"><label for="hgO">Organisme (facultatif)</label><input id="hgO" maxlength="80"></div>
+      <div class="field"><label for="hgD">Date</label><input id="hgD" type="date" value="${today}" max="${today}"></div>
+      <div class="field"><label for="hgPh">Photo de l'attestation</label><input id="hgPh" type="file" accept="image/*" capture="environment"></div>`
+    : kind === "nuisible" ? `<h2 class="h">Visite nuisibles</h2><div class="sub">Passage de la société de dératisation et désinsectisation, ou contrôle fait par vous.</div>
+      <div class="field"><label for="hgS">Entreprise (facultatif)</label><input id="hgS" maxlength="80"></div>
+      <div class="field"><label for="hgD">Date</label><input id="hgD" type="date" value="${today}" max="${today}"></div>
+      <label class="sw" style="margin:6px 0 10px"><input type="checkbox" id="hgTr"><span><b>Traces de nuisibles constatées</b><small>Rongeurs, insectes, déjections…</small></span></label>
+      <div class="field"><label for="hgB">Observations et actions</label><textarea id="hgB" maxlength="400" rows="3"></textarea></div>
+      <div class="field"><label for="hgPh">Photo du rapport de visite</label><input id="hgPh" type="file" accept="image/*" capture="environment"></div>`
+    : `<h2 class="h">Non-conformité</h2><div class="sub">Ce qui s'est passé et ce que vous avez fait. Le contrôle sanitaire regarde surtout les actions.</div>
+      <div class="field"><label for="hgB">Problème constaté</label><textarea id="hgB" maxlength="400" rows="3" placeholder="Ex. : panne du congélateur pendant la nuit"></textarea></div>
+      <div class="field"><label for="hgA">Action corrective</label><textarea id="hgA" maxlength="400" rows="2" placeholder="Ex. : produits jetés, technicien appelé"></textarea></div>`;
+  openSheet(body + `<button class="btn" id="hgOk">Enregistrer</button>`, () => {
+    $("hgOk").onclick = async () => {
+      let data, alerte = false;
+      if (kind === "formation") { const qui = $("hgQ").value.trim(); if (!qui) return toast(TR("Indiquez le prénom"));
+        data = {qui, titre: $("hgT").value, org: $("hgO").value.trim(), date: $("hgD").value || today}; }
+      else if (kind === "nuisible") { data = {soc: $("hgS").value.trim(), date: $("hgD").value || today, traces: $("hgTr").checked, obs: $("hgB").value.trim()}; alerte = data.traces; }
+      else { const desc = $("hgB").value.trim(); if (!desc) return toast(TR("Décrivez le problème")); data = {desc, action: $("hgA").value.trim()}; alerte = true; }
+      $("hgOk").classList.add("busy");
+      if ($("hgPh")) try { data.photo = await hygPhoto($("hgPh").files[0]); } catch (e) { toast(TR("Photo non enregistrée") + " : " + frErr(e)); }
+      if (await act(() => hygAdd(kind, data, alerte), TR("Ajouté au registre ✓"))) { closeSheet(); renderHyg(); } else $("hgOk").classList.remove("busy");
+    };
+  });
 }
 
 /* ---------- Historique ---------- */
@@ -384,14 +549,22 @@ function hygLine(r) {
   if (r.type === "temp") return `${TR(d.n)} : ${deg(d.v)}${d.action ? " — " + TR(d.action) + (d.note ? " (" + d.note + ")" : "") : ""}`;
   if (r.type === "recep") return `${d.prod || TR(d.cat)}${d.four ? " · " + d.four : ""}${d.v != null ? " · " + deg(d.v) : ""} · ${TR(d.ok === false ? "refusée" : "acceptée")}${d.pb && d.pb.length ? " — " + d.pb.map(TR).join(", ") : ""}${d.action ? " — " + d.action : ""}`;
   if (r.type === "net") return TR(d.n || "");
+  if (r.type === "huile") return `${TR(d.n || "")} : ${d.pc != null && d.pc !== "" ? d.pc + " %" : "—"} · ${TR(HYG_HUILE_DEC[d.dec] || "")}${d.aspect === false ? " — " + TR("aspect anormal") : ""}`;
+  if (r.type === "refroid") return d.etape === "debut" ? `${d.prod} : ${TR("début")} ${deg(d.v)}` : `${d.prod} : ${deg(d.v0)} → ${deg(d.v)} ${TR("en")} ${dur(d.min)}${d.action ? " — " + TR(d.action) + (d.note ? " (" + d.note + ")" : "") : ""}`;
+  if (r.type === "formation") return `${d.qui || ""} : ${TR(d.titre || "")}${d.org ? " · " + d.org : ""}`;
+  if (r.type === "nuisible") return `${d.soc || TR("Visite")}${d.traces ? " — " + TR("traces constatées") : ""}${d.obs ? " — " + d.obs : ""}`;
+  if (r.type === "nc") return `${d.desc || ""}${d.action ? " — " + d.action : ""}`;
   return d.n || d.note || "";
 }
 function hygHistSheet() {
   const list = hygR().slice(0, 120);
   openSheet(`<h2 class="h">Historique des relevés</h2><div class="sub">Les 35 derniers jours. Le dossier PDF couvre jusqu'à 6 mois.</div>
-    <div class="card list">${list.map(r => `<div class="row"><div class="grow"><div class="name" style="font-size:14px">${esc(hygLine(r))}</div><div class="meta">${esc(HYG_TYPES[r.type] || r.type)} · ${dmy(r.le)} ${hhmm(r.le)}${r.par ? " · " + esc(r.par) : ""}</div></div>
-      ${r.alerte ? `<span class="badge b-bad">Alerte</span>` : ""}${hygBoss() ? `<button class="mini" data-hdel="${esc(r.id)}" style="background:var(--badT);color:var(--bad)">Retirer</button>` : ""}</div>`).join("") || `<div class="empty">Aucun relevé pour l'instant.</div>`}</div>`, () => {
+    <div class="card list">${list.map(r => `<div class="row"><div class="grow"><div class="name" style="font-size:14px">${esc(hygLine(r))}</div><div class="meta">${esc(TR(HYG_TYPES[r.type] || r.type))} · ${dmy(r.le)} ${hhmm(r.le)}${r.par ? " · " + esc(r.par) : ""}</div></div>
+      ${r.data && r.data.photo ? `<button class="mini" data-hph="${esc(r.id)}" style="background:var(--card2);color:inherit;margin-right:6px" aria-label="Photo">📷</button>` : ""}${r.alerte ? `<span class="badge b-bad">Alerte</span>` : ""}${hygBoss() ? `<button class="mini" data-hdel="${esc(r.id)}" style="background:var(--badT);color:var(--bad)">Retirer</button>` : ""}</div>`).join("") || `<div class="empty">Aucun relevé pour l'instant.</div>`}</div>`, () => {
     document.querySelectorAll("[data-hdel]").forEach(b => armBtn(b, "Confirmer", async () => { if (await act(() => hygDel(b.dataset.hdel), "Relevé retiré")) hygHistSheet(); }));
+    document.querySelectorAll("[data-hph]").forEach(b => b.onclick = async () => { const r = hygR().find(x => String(x.id) === b.dataset.hph), u = r && await hygPhotoUrl(r.data.photo);
+      if (!u) return toast(TR("Photo introuvable"));
+      openSheet(`<h2 class="h">${esc(TR(HYG_TYPES[r.type] || ""))}</h2><div class="sub">${esc(hygLine(r))} · ${dmy(r.le)}</div><img src="${esc(u)}" alt="" style="width:100%;border-radius:12px"><div class="gap"></div><button class="btn ghost" id="hphB">Retour</button>`, () => { $("hphB").onclick = hygHistSheet; }); });
   });
 }
 
@@ -409,16 +582,24 @@ function hygDossierSheet() {
       else recs = recs.filter(r => new Date(r.le) >= from).slice().reverse();
       $("hdGo").classList.remove("busy");
       const c = hygCfg() || {}, tbl = (title, rows, head) => rows.length ? `<h3>${title}</h3><table><thead><tr>${head.map(h => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table>` : "";
+      if (cloud()) try { const f = await q(sb.from("hygiene").select("type,le,par_nom,data,alerte").eq("etab_id", ETAB.id).eq("type", "formation").lt("le", from.toISOString()).order("le").limit(300));
+        recs = f.map(x => ({type: x.type, le: x.le, par: x.par_nom || "", data: x.data || {}, alerte: x.alerte})).concat(recs); } catch (e) {}
+      else recs = hygR().filter(r => r.type === "formation" && new Date(r.le) < from).reverse().concat(recs);
       const T = recs.filter(r => r.type === "temp"), R = recs.filter(r => r.type === "recep"), N = recs.filter(r => r.type === "net"), A = recs.filter(r => r.alerte);
+      const H = recs.filter(r => r.type === "huile"), RF = recs.filter(r => r.type === "refroid" && r.data.etape === "fin"), F = recs.filter(r => r.type === "formation"), NU = recs.filter(r => r.type === "nuisible");
       const td = s => `<td>${esc(s ?? "")}</td>`;
       const html = `<h1>${esc(S.bar || "Établissement")} : plan de maîtrise sanitaire</h1>
         <p>${TR("Période")} : ${dmy(from)} – ${dmy(new Date())}</p><p>${TR("Équipements suivis :")} ${esc((c.eq || []).map(e => TR(e.n) + " (" + hygRange(e) + ")").join(", ") || "—")}</p>
-        ${tbl("Non-conformités et actions correctives", A.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(HYG_TYPES[r.type])}${td(hygLine(r))}${td(r.par)}</tr>`), ["Date", "Type", "Détail", "Par"])}
+        ${tbl("Non-conformités et actions correctives", A.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(TR(HYG_TYPES[r.type]))}${td(hygLine(r))}${td(r.par)}</tr>`), ["Date", "Type", "Détail", "Par"])}
         ${tbl("Relevés de température", T.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(TR(r.data.n))}${td(deg(r.data.v))}${td(r.alerte ? TR(r.data.action || "Hors limite") + (r.data.note ? " — " + r.data.note : "") : TR("Conforme"))}${td(r.par)}</tr>`), ["Date", "Équipement", "Température", "Résultat", "Par"])}
         ${tbl("Contrôles à réception", R.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(r.data.four)}${td(r.data.prod || TR(r.data.cat))}${td(r.data.v != null ? deg(r.data.v) : "—")}${td(TR(r.data.ok === false ? "Refusée" : "Acceptée") + (r.data.pb && r.data.pb.length ? " — " + r.data.pb.map(TR).join(", ") : "") + (r.data.action ? " — " + r.data.action : ""))}${td(r.data.photo ? TR("Oui") : "—")}${td(r.par)}</tr>`), ["Date", "Fournisseur", "Produit", "Température", "Décision", "Photo étiquette", "Par"])}
+        ${tbl("Huile de friture", H.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(TR(r.data.n))}${td(r.data.pc != null && r.data.pc !== "" ? r.data.pc + " %" : "—")}${td(TR(r.data.aspect === false ? "Anormal" : "Normal"))}${td(TR(HYG_HUILE_DEC[r.data.dec] || ""))}${td(r.par)}</tr>`), ["Date", "Friteuse", "Composés polaires", "Aspect", "Décision", "Par"])}
+        ${tbl("Refroidissement rapide", RF.map(r => `<tr>${td(r.data.prod)}${td(dmy(r.data.t0) + " " + hhmm(r.data.t0) + " · " + deg(r.data.v0))}${td(hhmm(r.le) + " · " + deg(r.data.v))}${td(dur(r.data.min))}${td(r.alerte ? TR(r.data.action || "Non conforme") + (r.data.note ? " — " + r.data.note : "") : TR("Conforme"))}${td(r.par)}</tr>`), ["Produit", "Début", "Fin", "Durée", "Résultat", "Par"])}
+        ${tbl("Formation à l'hygiène", F.map(r => `<tr>${td(r.data.date ? dmy(r.data.date) : dmy(r.le))}${td(r.data.qui)}${td(TR(r.data.titre))}${td(r.data.org)}${td(r.data.photo ? TR("Oui") : "—")}</tr>`), ["Date", "Personne", "Formation", "Organisme", "Attestation"])}
+        ${tbl("Lutte contre les nuisibles", NU.map(r => `<tr>${td(r.data.date ? dmy(r.data.date) : dmy(r.le))}${td(r.data.soc)}${td((r.data.traces ? TR("Traces constatées") + (r.data.obs ? " — " : "") : "") + (r.data.obs || ""))}${td(r.data.photo ? TR("Oui") : "—")}</tr>`), ["Date", "Entreprise", "Observations", "Rapport"])}
         ${tbl("Plan de nettoyage", N.map(r => `<tr>${td(dmy(r.le) + " " + hhmm(r.le))}${td(TR(r.data.n))}${td(r.par)}</tr>`), ["Date", "Tâche", "Par"])}
         ${recs.length ? "" : "<p>Aucun enregistrement sur cette période.</p>"}
-        <p class="pf">Document généré par Dosis Bar le ${dmy(new Date())}. Les photos d'étiquettes sont consultables dans l'application.</p>`;
+        <p class="pf">Document généré par Dosis Bar le ${dmy(new Date())}. Les photos (étiquettes, attestations, rapports) sont consultables dans l'application, dans l'historique.</p>`;
       const pa = $("printArea"); pa.innerHTML = html; window.print();
     };
   });
