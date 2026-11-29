@@ -1353,11 +1353,11 @@ function cocktailSheet(id) {
       $("kIng").querySelectorAll("[data-del]").forEach(b => b.onclick = () => { ing.splice(+b.dataset.del, 1); drawIng(); upd(); }); };
     const read = () => ({n:$("kN").value.trim(),cat:$("kT").value,s:num($("kS").value),x:num($("kX").value),ing:ing.filter(g => byId(g.p) && g.cl > 0).map(g => ({...g}))});
     const upd = () => { const x = read(), c = cockCalc(x), sg = suggest(c.cost, c.alc, S.target);
-      const lines = x.ing.map(g => { const p = byId(g.p); return `${esc(p.n.split(" ")[0])} ${eur(pcost(p, g.cl))}`; }).join(" + ");
+      const lines = x.ing.map(g => { const p = byId(g.p); return `${esc(TR(p.n))} ${eur(pcost(p, g.cl))}`; }).join(" + ");
       const hot = x.cat === "Boissons chaudes";
       $("kRes").innerHTML = `<div><div class="l">Coût ${hot ? "de la boisson" : "du cocktail"}</div><div class="v h">${eur(c.cost)}</div></div><div><div class="l">Gagné par ${hot ? "tasse" : "verre"}</div><div class="v h">${eur(c.marg)}</div></div>
        <div><div class="l">Taux de marge</div><div class="v h" style="color:${tone(c.rate)}">${pct(c.rate)}</div></div><div><div class="l">Prix conseillé (${S.target} %)</div><div class="v h">${eur(sg)}</div></div>
-       <div style="grid-column:1/-1"><div class="l">Détail du coût · TVA ${f1(c.tva * 100)} %</div><div style="font-size:12px;margin-top:3px">${lines || "—"}${x.x ? " + extras " + eur(x.x) : ""}</div></div>${zonesLine(x.s, c)}
+       <div style="grid-column:1/-1"><div class="l">Détail du coût${c.tva ? " · TVA " + f1(c.tva * 100) + " %" : ""}</div><div style="font-size:12px;margin-top:3px">${lines || "—"}${x.x ? " + extras " + eur(x.x) : ""}</div></div>${zonesLine(x.s, c)}
        <div style="grid-column:1/-1"><div class="l">Allergènes (d'après les produits)</div><div style="font-size:12px;margin-top:3px">${esc(algText(cockAlg(x)))}</div></div>${chBlock(c, c.alc, "kS", upd)}`; armCh("kS", upd); };
     drawIng(); upd(); ["kN","kS","kX","kT"].forEach(i => $(i).oninput = upd);
     $("kAdd").onclick = () => { const u = S.products.find(p => !ing.some(g => g.p === p.id)) || S.products[0]; ing.push({p: u.id, cl: 2}); drawIng(); upd(); };

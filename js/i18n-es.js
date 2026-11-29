@@ -2119,4 +2119,7 @@ window.DOSIS_I18N.es = {"centilitres (liquides)":"centilitros (líquidos)",
 "Observations":"Observaciones",
 "Rapport":"Informe",
 "Les photos (étiquettes, attestations, rapports) sont consultables dans l'application, dans l'historique.":"Las fotos (etiquetas, certificados, informes) se pueden consultar en la aplicación, en el historial.",
-"Fin":"Fin"};
+"Fin":"Fin",
+"Coût du cocktail":"Coste del cóctel",
+"Coût de la boisson":"Coste de la bebida",
+"Détail du coût":"Detalle del coste"};

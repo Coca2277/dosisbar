@@ -2119,4 +2119,7 @@ window.DOSIS_I18N.en = {"centilitres (liquides)":"centilitres (liquids)",
 "Observations":"Observations",
 "Rapport":"Report",
 "Les photos (étiquettes, attestations, rapports) sont consultables dans l'application, dans l'historique.":"Photos (labels, certificates, reports) can be viewed in the app, in the history.",
-"Fin":"End"};
+"Fin":"End",
+"Coût du cocktail":"Cocktail cost",
+"Coût de la boisson":"Drink cost",
+"Détail du coût":"Cost breakdown"};
