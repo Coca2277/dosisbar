@@ -337,6 +337,7 @@ async function loadCloud() {
     ETAB.nom = et.nom;
   }
   await refreshLive();
+  if (typeof hygLoad === "function") await hygLoad();
   lastLoad = Date.now(); save(); setSync("ok");
 }
 async function refreshLive() {
@@ -586,16 +587,17 @@ document.querySelectorAll("[data-go]").forEach(a => a.onclick = () => go(a.datas
 function navSync() {
   const cur = view === "menu" && menuKind === "c" ? "cuisine" : view;
   document.querySelectorAll("nav button").forEach(b => { b.classList.toggle("on", b.dataset.v === cur);
-    b.hidden = (isBarman() && b.dataset.v !== "service") || (b.dataset.v === "cuisine" && !restoOn()); });
+    b.hidden = (isBarman() && b.dataset.v !== "service" && b.dataset.v !== "hyg") || (b.dataset.v === "cuisine" && !restoOn())
+      || (b.dataset.v === "hyg" && !(isBarman() && typeof hygAllowed === "function" && hygAllowed())); });
   document.querySelectorAll(".dtabs button").forEach(b => { b.classList.toggle("on", b.dataset.v === cur);
-    b.classList.toggle("opt", b.dataset.v === "cuisine" && !restoOn()); b.hidden = isBarman(); });
+    b.classList.toggle("opt", b.dataset.v === "cuisine" && !restoOn()); b.hidden = isBarman() || (b.dataset.v === "hyg" && !(typeof hygAllowed === "function" && hygAllowed())); });
   document.querySelectorAll(".dk.dsvc,.dk.dlink").forEach(b => b.hidden = isBarman() || (b.id === "dSvc" && view === "service"));
   const t = document.querySelector("#v-menu > h2"), st = document.querySelector("#v-menu > .sub");
   if (t) t.innerHTML = menuKind === "c" ? `<img src="icons/logo-resto.svg" width="24" height="28" alt="" style="vertical-align:-4px;margin-right:8px">Ma cuisine` : "Ma carte";
   if (st) st.textContent = menuKind === "c" ? "Plats, préparations et ingrédients" : "Touchez un produit pour le modifier";
 }
 function go(v) {
-  if (isBarman()) v = "service";
+  if (isBarman() && v !== "hyg") v = "service";
   if (v === "cuisine") { menuKind = "c"; v = "menu"; }
   else if (v === "menu" && menuKind === "c") menuKind = "p";
   view = v;
@@ -611,6 +613,7 @@ function render() {
   if (view === "service") renderService();
   if (view === "calc") renderCalc();
   if (view === "stock") renderStock();
+  if (view === "hyg" && typeof renderHyg === "function") renderHyg();
 }
 
 /* ================= Accueil ================= */
@@ -706,7 +709,7 @@ function renderHome() {
   renderAccBan(); renderDHome();
   const im = $("tonight").querySelector("[data-imp]"); if (im) im.onclick = importSheet;
 
-  renderCharges(d); renderPertes();
+  renderCharges(d); renderPertes(); if (typeof hygHomeCard === "function") hygHomeCard();
   const o = opportunities();
   $("oppTotal").textContent = o.length ? "+" + eur(o.reduce((s, i) => s + i.month, 0), 0) + " / mois" : "";
   $("opps").innerHTML = o.length ? o.slice(0, 4).map(i => `
@@ -1482,7 +1485,7 @@ function platSheet(id) {
 }
 const METIERS = [["bar","Bar"],["bar-resto","Bar-restaurant"],["resto","Restaurant"],["fastfood","Restauration rapide"],["traiteur","Traiteur"]];
 function restoSheet() {
-  if (!restoAllowed()) return openSheet(`<h2 class="h"><img src="icons/logo-resto.svg" width="22" height="25" alt="" style="vertical-align:-5px;margin-right:6px">Dosis Resto</h2><div class="sub">Fiches plats, préparations, coût de l'assiette et allergènes, dans la même app que votre bar.</div>
+  if (!restoAllowed()) return openSheet(`<h2 class="h"><img src="icons/logo-resto.svg" width="22" height="25" alt="" style="vertical-align:-5px;margin-right:6px">Dosis Resto</h2><div class="sub">Fiches plats, préparations, coût de l'assiette, allergènes et hygiène, dans la même app que votre bar.</div>
     <div class="card"><div class="name">+ ${prixAbo("resto")} HT par mois</div><div class="meta" style="white-space:normal">À ajouter à votre abonnement, ou incluse dans la formule Pro. Vos fiches déjà créées sont conservées.</div></div>
     <button class="btn" id="roAbo">Ajouter Dosis Resto à mon abonnement</button>`, () => { $("roAbo").onclick = () => { closeSheet(); setTimeout(aboSheet, 250); }; });
   const r = Object.assign({on: false, metier: "bar-resto", target: 70}, S.resto || {});
@@ -1871,15 +1874,19 @@ async function bilanSheet(off = 0) {
 
 /* ================= Abonnement (Mollie) ================= */
 /* Grilles de prix HT par mois. v1 = abonnés d'avant le 26/11/2026 (prix gardé tant qu'ils restent abonnés).
-   v2 = grille internationale : la devise dépend du pays de l'établissement. Mêmes valeurs dans la fonction « abonnement ». */
+   v2 = grille internationale du 26/11/2026 (gardée par ses abonnés). v3 = grille du 29/11/2026 : Dosis Resto inclut l'hygiène.
+   La devise dépend du pays de l'établissement. Mêmes valeurs dans la fonction « abonnement ». */
 const GRILLES = {v1: {EUR: {pilote: 19, bar: 29, pro: 59, resto: 15}},
   v2: {EUR: {pilote: 19, bar: 35, pro: 79, resto: 20}, GBP: {pilote: 19, bar: 32, pro: 69, resto: 17},
-       CHF: {pilote: 25, bar: 45, pro: 95, resto: 25}, USD: {pilote: 25, bar: 49, pro: 99, resto: 25}}};
+       CHF: {pilote: 25, bar: 45, pro: 95, resto: 25}, USD: {pilote: 25, bar: 49, pro: 99, resto: 25}},
+  v3: {EUR: {pilote: 19, bar: 35, pro: 99, resto: 35}, GBP: {pilote: 19, bar: 32, pro: 89, resto: 30},
+       CHF: {pilote: 25, bar: 45, pro: 119, resto: 40}, USD: {pilote: 25, bar: 49, pro: 129, resto: 45}}};
 const PAYS_UE = ["FR","ES","PT","IT","DE","AT","BE","NL","LU","IE","GR","CY","MT","HR","SI","SK","FI","EE","LV","LT","BG","CZ","PL","HU","RO","DK","SE"];
 const aboDevise = () => ({GB: "GBP", CH: "CHF", US: "USD"})[PAYS.pays()] || "EUR";
 function aboGrille() { const a = S.abo || {};   // abonné actif avec l'ancienne grille : on garde ses prix
   if (a.statut === "actif" && (a.grille || "v1") === "v1") return {g: GRILLES.v1.EUR, cur: "EUR"};
-  const cur = a.statut === "actif" && a.devise ? a.devise : aboDevise(); return {g: GRILLES.v2[cur] || GRILLES.v2.EUR, cur}; }
+  const cur = a.statut === "actif" && a.devise ? a.devise : aboDevise();
+  const gr = a.statut === "actif" && a.grille === "v2" ? GRILLES.v2 : GRILLES.v3; return {g: gr[cur] || gr.EUR, cur}; }
 function aboTva() { const p = PAYS.pays();   // TVA française seulement pour la France ; UE : autoliquidation ; hors UE : pas de TVA
   if (p === "FR") return {taux: 20, label: "TTC (TVA 20 %)", ue: false};
   if (PAYS_UE.includes(p)) return {taux: 0, label: "Sans TVA française (autoliquidation)", ue: true};
@@ -1970,10 +1977,10 @@ function aboSheet() {
     ${a.statut !== "aucun" ? `<div class="card"><div class="row"><div class="grow"><div class="name">${a.formule ? ABO_NOMS[a.formule] + (a.resto && a.formule !== "pro" ? " + Dosis Resto" : "") : "Abonnement"}</div>
       <div class="meta">${a.montant_ttc ? moneyC(+a.montant_ttc, a.devise || "EUR") + (a.annuel ? " / an" : " / mois") : ""}${a.paye_jusqu ? " · " + (a.statut === "annule" ? "accès jusqu'au " : "prochain prélèvement le ") + new Date(a.paye_jusqu).toLocaleDateString(LOC()) : ""}</div></div><span class="badge ${st[1]}">${st[0]}</span></div></div>` : ""}
     <div class="lbl"><span>${actif ? "Changer de formule" : "Choisir une formule"}</span></div>
-    <div class="abos">${card("pilote", "2 mois offerts, puis prix bloqué à vie. Avec le code pilote.")}${card("bar", "Toutes les fonctions du bar, équipe incluse.")}${card("pro", "Marges, service, stock et équipe, Dosis Resto inclus, factures lues automatiquement, caisse connectée.")}</div>
+    <div class="abos">${card("pilote", "2 mois offerts, puis prix bloqué à vie. Avec le code pilote.")}${card("bar", "Toutes les fonctions du bar, équipe incluse.")}${card("pro", "Marges, service, stock et équipe, Dosis Resto et hygiène inclus, factures lues automatiquement, caisse connectée.")}</div>
     <div class="field" id="abCodeF" hidden><label for="abCode">Code pilote</label><input id="abCode" autocapitalize="characters" placeholder="Code reçu de Dosis Bar" maxlength="30"></div>
     <div class="seg" id="abPer" style="margin:2px 0 12px"><button type="button" data-p="m" class="${an ? "" : "on"}">Au mois</button><button type="button" data-p="a" class="${an ? "on" : ""}">À l'année · 2 mois offerts</button></div>
-    <label class="sw" id="abRestoF" style="margin:6px 0 14px"><input type="checkbox" id="abResto" ${r ? "checked" : ""}><span><b>Dosis Resto</b><small>Plats, préparations, coût de l'assiette : + ${M(ABO_HT.resto, 0)} HT / mois</small></span></label>
+    <label class="sw" id="abRestoF" style="margin:6px 0 14px"><input type="checkbox" id="abResto" ${r ? "checked" : ""}><span><b>Dosis Resto</b><small>Plats, préparations, coût de l'assiette et hygiène : + ${M(ABO_HT.resto, 0)} HT / mois</small></span></label>
     <div class="card" style="background:var(--card2)"><div class="res"><div><div class="l" id="abPerL">Par mois</div><div class="v h" id="abHT"></div></div><div><div class="l">${TV.label}</div><div class="v h" id="abTTC"></div></div><div style="grid-column:1/-1;font-size:12px;color:var(--mut)" id="abNote"></div></div></div>
     <div class="lbl"><span>Informations de facturation</span></div>
     <div class="field"><label for="fxNom">Raison sociale</label><input id="fxNom" maxlength="120" value="${esc(fx.nom || ETAB.nom || "")}" placeholder="Nom de la société ou de l'entreprise"></div>

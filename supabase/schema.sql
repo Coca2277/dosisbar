@@ -1197,3 +1197,44 @@ alter table abonnements add column if not exists grille text not null default 'v
 alter table abonnements add column if not exists devise text not null default 'EUR';
 alter table abonnements add column if not exists tva_taux numeric not null default 20;
 alter table factures add column if not exists devise text not null default 'EUR';
+
+-- ================= Migration 19 : module Hygiène (29/11/2026) =================
+-- Relevés du plan de maîtrise sanitaire : températures, livraisons, nettoyage (puis huile, refroidissement, registres).
+-- Tous les membres (patron, barman, cuisine) peuvent enregistrer ; seul le patron peut corriger ou retirer.
+-- Grille v3 des prix : Dosis Resto + hygiène 35 € HT, Pro 99 € HT (les abonnés v1 et v2 gardent leurs prix).
+create table if not exists public.hygiene (
+  id       bigint generated always as identity primary key,
+  etab_id  uuid not null references public.etablissements(id) on delete cascade,
+  type     text not null check (type in ('temp','recep','net','huile','refroid','formation','nuisible','nc')),
+  le       timestamptz not null default now(),
+  par      uuid references auth.users(id) on delete set null default auth.uid(),
+  par_nom  text check (char_length(par_nom) <= 80),
+  data     jsonb not null default '{}'::jsonb,
+  alerte   boolean not null default false
+);
+create index if not exists hygiene_etab_le on public.hygiene(etab_id, le desc);
+alter table public.hygiene enable row level security;
+drop policy if exists hygiene_lire on public.hygiene;
+drop policy if exists hygiene_ajouter on public.hygiene;
+drop policy if exists hygiene_modifier on public.hygiene;
+drop policy if exists hygiene_retirer on public.hygiene;
+create policy hygiene_lire on public.hygiene for select to authenticated using (public.est_membre(etab_id));
+create policy hygiene_ajouter on public.hygiene for insert to authenticated with check (public.est_membre(etab_id) and par = auth.uid());
+create policy hygiene_modifier on public.hygiene for update to authenticated using (public.est_patron(etab_id)) with check (public.est_patron(etab_id));
+create policy hygiene_retirer on public.hygiene for delete to authenticated using (public.est_patron(etab_id));
+revoke all on public.hygiene from anon;
+grant select, insert, update, delete on public.hygiene to authenticated;
+drop trigger if exists verif_ecriture on public.hygiene;
+create trigger verif_ecriture before insert or update or delete on public.hygiene for each row execute function public._verif_ecriture();
+
+-- Photos des étiquettes : rangées par établissement (dossier = id de l'établissement), privées
+insert into storage.buckets (id, name, public) values ('hygiene', 'hygiene', false) on conflict (id) do nothing;
+drop policy if exists hygiene_photos_lire on storage.objects;
+drop policy if exists hygiene_photos_ajouter on storage.objects;
+drop policy if exists hygiene_photos_retirer on storage.objects;
+create policy hygiene_photos_lire on storage.objects for select to authenticated
+  using (bucket_id = 'hygiene' and public.est_membre(((storage.foldername(name))[1])::uuid));
+create policy hygiene_photos_ajouter on storage.objects for insert to authenticated
+  with check (bucket_id = 'hygiene' and public.est_membre(((storage.foldername(name))[1])::uuid));
+create policy hygiene_photos_retirer on storage.objects for delete to authenticated
+  using (bucket_id = 'hygiene' and public.est_patron(((storage.foldername(name))[1])::uuid));

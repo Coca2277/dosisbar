@@ -3,13 +3,17 @@
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const APP = "https://dosisbar.com/app.html";
-// Grilles HT par mois. v1 : abonnés d'avant le 26/11/2026 (prix gardé tant qu'ils restent abonnés). v2 : grille internationale.
+// Grilles HT par mois. v1 : abonnés d'avant le 26/11/2026, v2 : abonnés du 26 au 29/11/2026 (prix gardés tant qu'ils restent abonnés).
+// v3 : grille du 29/11/2026, Dosis Resto inclut l'hygiène.
 type G = { pilote: number; bar: number; pro: number; resto: number };
 const GRILLES: Record<string, Record<string, G>> = {
   v1: { EUR: { pilote: 19, bar: 29, pro: 59, resto: 15 } },
   v2: { EUR: { pilote: 19, bar: 35, pro: 79, resto: 20 }, GBP: { pilote: 19, bar: 32, pro: 69, resto: 17 },
         CHF: { pilote: 25, bar: 45, pro: 95, resto: 25 }, USD: { pilote: 25, bar: 49, pro: 99, resto: 25 } },
+  v3: { EUR: { pilote: 19, bar: 35, pro: 99, resto: 35 }, GBP: { pilote: 19, bar: 32, pro: 89, resto: 30 },
+        CHF: { pilote: 25, bar: 45, pro: 119, resto: 40 }, USD: { pilote: 25, bar: 49, pro: 129, resto: 45 } },
 };
+const GRILLE_ACTUELLE = "v3";
 const FORMULES = ["pilote", "bar", "pro"];
 const PAYS_UE = ["FR","ES","PT","IT","DE","AT","BE","NL","LU","IE","GR","CY","MT","HR","SI","SK","FI","EE","LV","LT","BG","CZ","PL","HU","RO","DK","SE"];
 const deviseDe = (pays: string) => ({ GB: "GBP", CH: "CHF", US: "USD" } as Record<string, string>)[pays] || "EUR";
@@ -39,7 +43,8 @@ async function mollie(path: string, method = "GET", body?: unknown) {
 }
 
 function tarif(formule: string, resto: boolean, grille: string, devise: string, tva: number) {
-  const g = (GRILLES[grille] || GRILLES.v2)[devise] || GRILLES.v2.EUR;
+  const G0 = GRILLES[grille] || GRILLES[GRILLE_ACTUELLE];
+  const g = G0[devise] || G0.EUR;
   const ht = g[formule as keyof G] + (resto && formule !== "pro" ? g.resto : 0);
   return { ht, ttc: Math.round(ht * (100 + tva)) / 100 };
 }
@@ -76,7 +81,7 @@ Deno.serve(async (req) => {
       if (ab.statut === "actif" && ab.mollie_abonnement) return json({ error: "Un abonnement est déjà actif : utilisez « Changer de formule »" }, 400);
       const resto = !!b.resto && formule !== "pro";
       const annuel = !!b.annuel && formule !== "pilote";
-      const t = tarif(formule, resto, "v2", devise, tva);
+      const t = tarif(formule, resto, GRILLE_ACTUELLE, devise, tva);
       const periode = annuel ? Math.round(t.ttc * MOIS_PAR_AN * 100) / 100 : t.ttc;
       let client = ab.mollie_client;
       if (!client) {
@@ -90,11 +95,11 @@ Deno.serve(async (req) => {
         sequenceType: "first",
         redirectUrl: APP + "?abonnement=retour",
         webhookUrl: url + "/functions/v1/mollie-webhook",
-        metadata: { etab, formule, resto, annuel, ttc: periode, devise, tva, grille: "v2" },
+        metadata: { etab, formule, resto, annuel, ttc: periode, devise, tva, grille: GRILLE_ACTUELLE },
       });
       await admin.from("abonnements").upsert({
         etab_id: etab, formule, resto, statut: ab.statut === "actif" ? "actif" : "en_attente",
-        montant_ttc: periode, annuel, mollie_client: client, grille: "v2", devise, tva_taux: tva, maj: new Date().toISOString(),
+        montant_ttc: periode, annuel, mollie_client: client, grille: GRILLE_ACTUELLE, devise, tva_taux: tva, maj: new Date().toISOString(),
       });
       return json({ url: p._links.checkout.href });
     }
