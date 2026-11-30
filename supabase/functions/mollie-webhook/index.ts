@@ -18,6 +18,14 @@ async function mollie(path: string, method = "GET", body?: unknown) {
   return j;
 }
 
+// Recalcul de la remise multi-établissements du payeur (fait par la fonction « abonnement »)
+async function regrouper(url: string, payeur: unknown) {
+  if (!payeur) return;
+  const key = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+  try { await fetch(url + "/functions/v1/abonnement", { method: "POST", headers: { Authorization: "Bearer " + key, apikey: key, "Content-Type": "application/json" }, body: JSON.stringify({ action: "regrouper", payeur }) }); }
+  catch (_) { /* recalculé au prochain paiement */ }
+}
+
 // ---------- Factures ----------
 const VENDEUR = {
   nom: "PARIS RHUM CLUB", forme: "SAS au capital de 1 500 €", adresse: "12 B rue de Béziers, 93150 Le Blanc-Mesnil, France",
@@ -86,11 +94,14 @@ async function facturer(admin: any, p: any, etab: string, ab: Record<string, unk
   const verif = p.sequenceType === "first" && formule === "pilote";
   const ht = Math.round((ttc / (1 + taux / 100)) * 100) / 100, tva = Math.round((ttc - ht) * 100) / 100;
   const pays = String(e?.options?.pays || "FR");
+  const remise = verif ? 0 : +((p.sequenceType === "first" ? p.metadata?.remise : ab?.remise_pct) || 0);
+  const plein = remise ? Math.round((ht / (1 - remise / 100)) * 100) / 100 : ht;
   const lignes: Ligne[] = [{
     designation: verif ? "Validation du moyen de paiement – offre pilote" : nom,
     detail: verif ? "Les 2 premiers mois de l'offre pilote sont offerts" : `Période du ${jour(payee)} au ${jour(plusMois(payee, (p.metadata?.annuel ?? ab?.annuel) ? 12 : 1))}`,
-    qte: 1, pu_ht: ht,
+    qte: 1, pu_ht: plein,
   }];
+  if (remise) lignes.push({ designation: `Remise multi-établissements (−${remise} %)`, detail: "Plusieurs établissements abonnés par le même client", qte: 1, pu_ht: Math.round((ht - plein) * 100) / 100 });
   const { data: f, error } = await admin.rpc("emettre_facture", {
     p_paiement: p.id, p_etab: etab, p_payee: payee.toISOString(), p_client: client, p_lignes: lignes,
     p_ht: ht, p_tva: tva, p_ttc: ttc, p_html: htmlFacture(client, lignes, ht, tva, ttc, payee, p.id, taux, pays),
@@ -150,7 +161,9 @@ Deno.serve(async (req) => {
         await admin.from("abonnements").upsert({
           etab_id: etab, formule, resto, annuel, statut: "actif", montant_ttc: ttc, paye_jusqu: iso(debut),
           mollie_client: p.customerId, mollie_abonnement: s.id, grille, devise, tva_taux: tva, maj: new Date().toISOString(),
+          payeur: p.metadata.payeur || ab?.payeur || null, remise_pct: +(p.metadata.remise || 0),
         });
+        await regrouper(url, p.metadata.payeur || ab?.payeur);
       } else if (["failed", "canceled", "expired"].includes(p.status) && ab?.statut === "en_attente") {
         await admin.from("abonnements").update({ statut: "aucun", maj: new Date().toISOString() }).eq("etab_id", etab);
       }
@@ -159,8 +172,10 @@ Deno.serve(async (req) => {
         const base = ab?.paye_jusqu ? new Date(String(ab.paye_jusqu)) : new Date();
         const fin = plusMois(base < new Date() ? new Date() : base, ab?.annuel ? 12 : 1);
         await admin.from("abonnements").update({ statut: "actif", paye_jusqu: iso(fin), maj: new Date().toISOString() }).eq("etab_id", etab);
+        await regrouper(url, ab?.payeur);
       } else if (["failed", "charged_back"].includes(p.status)) {
         await admin.from("abonnements").update({ statut: "impaye", maj: new Date().toISOString() }).eq("etab_id", etab);
+        await regrouper(url, ab?.payeur);
       }
     }
     await facturer(admin, p, etab, ab);

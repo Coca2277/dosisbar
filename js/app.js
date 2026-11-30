@@ -334,7 +334,7 @@ async function loadCloud() {
       S.cmds = cr2.map(x => ({...x.data, id: x.id, le: x.le, statut: x.statut, recue_le: x.recue_le, total: +x.total_ht}));
       S.releves = rr.map(x => ({le: x.le, v: +x.valeur_ht, o: x.origine}));
     } catch (x) { S.fours = S.fours || []; S.cmds = S.cmds || []; S.releves = S.releves || []; }
-    try { S.abo = await q(sb.from("abonnements").select("formule,resto,statut,montant_ttc,paye_jusqu,annuel,grille,devise,tva_taux").eq("etab_id", e).maybeSingle()); } catch (x) { S.abo = S.abo || null; }
+    try { S.abo = await q(sb.from("abonnements").select("formule,resto,statut,montant_ttc,paye_jusqu,annuel,grille,devise,tva_taux,remise_pct").eq("etab_id", e).maybeSingle()); } catch (x) { S.abo = S.abo || null; }
     try { S.caisse = await q(sb.from("caisse_connexions").select("fournisseur,nom_compte,derniere_synchro,erreur").eq("etab_id", e).maybeSingle()); } catch (x) { S.caisse = S.caisse || null; }
     try { const chr = await q(sb.from("etab_charges").select("data").eq("etab_id", e).maybeSingle()); S.ch = chr ? chr.data : null; } catch (x) { S.ch = S.ch || null; }
     ETAB.nom = et.nom;
@@ -1982,7 +1982,7 @@ function aboSheet() {
       <span class="n">${ABO_NOMS[k]}</span><span class="p h">${M(ABO_HT[k], 0)} <small>HT / mois</small></span><span class="d">${desc}</span></button>`;
   openSheet(`<h2 class="h">Mon abonnement</h2><div class="sub">Paiement sécurisé par Mollie : carte bancaire ou prélèvement. Sans engagement, résiliable à tout moment.</div>
     ${a.statut !== "aucun" ? `<div class="card"><div class="row"><div class="grow"><div class="name">${a.formule ? ABO_NOMS[a.formule] + (a.resto && a.formule !== "pro" ? " + Dosis Resto" : "") : "Abonnement"}</div>
-      <div class="meta">${a.montant_ttc ? moneyC(+a.montant_ttc, a.devise || "EUR") + (a.annuel ? " / an" : " / mois") : ""}${a.paye_jusqu ? " · " + (a.statut === "annule" ? "accès jusqu'au " : "prochain prélèvement le ") + new Date(a.paye_jusqu).toLocaleDateString(LOC()) : ""}</div></div><span class="badge ${st[1]}">${st[0]}</span></div></div>` : ""}
+      <div class="meta">${a.montant_ttc ? moneyC(+a.montant_ttc, a.devise || "EUR") + (a.annuel ? " / an" : " / mois") : ""}${+a.remise_pct ? " · " + TR("remise multi-établissements") + " −" + (+a.remise_pct) + " %" : ""}${a.paye_jusqu ? " · " + (a.statut === "annule" ? "accès jusqu'au " : "prochain prélèvement le ") + new Date(a.paye_jusqu).toLocaleDateString(LOC()) : ""}</div></div><span class="badge ${st[1]}">${st[0]}</span></div></div>` : ""}
     <div class="lbl"><span>${actif ? "Changer de formule" : "Choisir une formule"}</span></div>
     <div class="abos">${card("pilote", "2 mois offerts, puis prix bloqué à vie. Avec le code pilote.")}${card("bar", "Toutes les fonctions du bar, équipe incluse.")}${card("pro", "Marges, service, stock et équipe, Dosis Resto et hygiène inclus, factures lues automatiquement, caisse connectée.")}</div>
     <div class="field" id="abCodeF" hidden><label for="abCode">Code pilote</label><input id="abCode" autocapitalize="characters" placeholder="Code reçu de Dosis Bar" maxlength="30"></div>
@@ -2011,13 +2011,18 @@ function aboSheet() {
     if ($("abFacts")) q(sb.from("factures").select("numero,emise_le,total_ttc,devise").eq("etab_id", ETAB.id).order("emise_le", {ascending: false}).order("numero", {ascending: false})).then(l => {
       $("abFacts").innerHTML = l.length ? l.map(x => `<a class="card row" style="text-decoration:none;color:inherit;margin-bottom:8px" href="facture.html?n=${encodeURIComponent(x.numero)}" target="_blank" rel="noopener"><div class="grow"><div class="name">Facture ${esc(x.numero)}</div><div class="meta">${new Date(x.emise_le).toLocaleDateString(LOC())}</div></div><b>${moneyC(+x.total_ttc, x.devise || "EUR")}</b></a>`).join("") : "Aucune facture pour l'instant. Elle arrive par email à chaque paiement.";
     }).catch(() => { $("abFacts").textContent = "Factures indisponibles pour le moment."; });
+    let autres = null;   // prix pleins HT des autres établissements déjà abonnés par ce patron
+    if (!actif) aboCall({action: "devis"}).then(d => { autres = d.autres || []; upd(); }).catch(() => {});
+    const remRang = i => i === 0 ? 0 : i <= 2 ? 20 : 25;
+    const remise = () => actif ? +(a.remise_pct || 0) : f === "pilote" || !autres ? 0 : remRang(autres.filter(x => x >= aboHT(f, r)).length);
     const upd = () => { document.querySelectorAll(".abo").forEach(b => b.classList.toggle("on", b.dataset.f === f));
       $("abCodeF").hidden = !(f === "pilote" && !actif); $("abRestoF").hidden = f === "pro"; r = $("abResto").checked;
       $("abPer").hidden = f === "pilote" || actif; if (f === "pilote") an = false;
       $("abPer").querySelectorAll("button").forEach(b => b.classList.toggle("on", (b.dataset.p === "a") === an));
-      const ht = aboHT(f, r) * (an ? ABO_MOIS_AN : 1); $("abPerL").textContent = an ? "Par an" : "Par mois";
+      const rm = remise(), ht = Math.round(aboHT(f, r) * (100 - rm)) / 100 * (an ? ABO_MOIS_AN : 1); $("abPerL").textContent = an ? "Par an" : "Par mois";
       $("abHT").textContent = M(ht) + " HT"; $("abTTC").textContent = M(Math.round(ht * (100 + TV.taux)) / 100);
-      $("abNote").textContent = actif ? "Le nouveau montant s'applique au prochain prélèvement." : f === "pilote" ? "Aujourd'hui : " + M(1, 0) + " pour valider votre moyen de paiement. Premier prélèvement dans 2 mois." : an ? `12 mois pour le prix de 10 : vous économisez ${M(aboHT(f, r) * 2, 0)} HT. Payé aujourd'hui, puis chaque année automatiquement.` : "Le premier mois est payé aujourd'hui, puis chaque mois automatiquement.";
+      const remTxt = rm ? TR("Remise multi-établissements") + ` −${rm} % ` + (actif ? TR("incluse.") : TR("incluse : vous avez déjà") + " " + autres.length + " " + TR(autres.length > 1 ? "établissements abonnés." : "établissement abonné.")) + " " : "";
+      $("abNote").textContent = remTxt + TR(actif ? "Le nouveau montant s'applique au prochain prélèvement." : f === "pilote" ? "Aujourd'hui : " + M(1, 0) + " pour valider votre moyen de paiement. Premier prélèvement dans 2 mois." : an ? `12 mois pour le prix de 10 : vous économisez ${M(Math.round(aboHT(f, r) * (100 - rm)) / 100 * 2, 0)} HT. Payé aujourd'hui, puis chaque année automatiquement.` : "Le premier mois est payé aujourd'hui, puis chaque mois automatiquement.");
       $("abGo").textContent = actif ? (f === a.formule && r === !!a.resto ? "Formule actuelle" : "Changer de formule") : "Continuer vers le paiement";
       $("abGo").disabled = actif && f === a.formule && r === !!a.resto; };
     document.querySelectorAll(".abo").forEach(b => b.onclick = () => { if (b.disabled) return; f = b.dataset.f; upd(); });
@@ -2220,6 +2225,7 @@ function settingsSheet() {
        ${typeof hygAllowed === "function" && hygAllowed() ? `<button class="btn ghost" id="invC" style="margin-top:10px">Inviter la cuisine (Hygiène uniquement)</button>` : ""}
        <div class="lbl"><span>Compte</span></div><div class="card list"><div class="row"><div class="grow"><div class="name">${esc(ME.email)}</div><div class="meta">Patron · ${esc(ETAB.nom)}</div></div></div></div>
        ${compteBtns()}
+       <button class="btn ghost" id="grpBtn" hidden>📊 Vue d'ensemble de mes établissements</button>
        <button class="btn ghost" id="swEtab">Changer d'établissement ou rejoindre</button><div class="gap"></div>
        <button class="btn danger" id="logout">Se déconnecter</button>`
     : (CLOUD ? `<div class="card" style="margin-top:16px"><div class="name">Sauvegardez votre carte en ligne</div><p class="tip" style="margin:4px 0 12px">Pour la retrouver sur tous vos appareils et la partager avec votre équipe.</p><button class="btn" id="goAcc">Créer un compte ou se connecter</button></div>` : "")
@@ -2249,6 +2255,7 @@ function settingsSheet() {
       loadTeam();
       $("invB").onclick = () => invite("barman"); $("invP").onclick = () => invite("patron"); if ($("invC")) $("invC").onclick = () => invite("cuisine");
       $("swEtab").onclick = () => { closeSheet(); showAuth("etab"); };
+      sb.rpc("mes_etablissements").then(({data}) => { const b = $("grpBtn"); if (b && data && data.filter(x => x.role === "patron").length > 1) { b.hidden = false; b.onclick = groupeSheet; } });
       $("logout").onclick = logout; compteArm();
     } else {
       if ($("goAcc")) $("goAcc").onclick = () => { closeSheet(); showAuth("login"); };
@@ -2521,6 +2528,37 @@ async function importDemo() {
     if (ing.length) await q(sb.from("cocktail_ingredients").insert(ing));
   }
   await q(sb.from("etablissements").update({objectif_spiritueux: D.target, objectif_bouteilles: D.target2 ?? 65, volume_mois: D.vol}).eq("id", ETAB.id));
+}
+// Vue d'ensemble des établissements du patron (Pro) : ventes et marge sur 30 jours, stock bas, alertes d'hygiène
+async function groupeSheet() {
+  if (!proAllowed()) { toast(TR("La vue d'ensemble de vos établissements est incluse dans Dosis Bar Pro.")); return aboSheet(); }
+  openSheet(`<h2 class="h">Mes établissements</h2><div class="sub">Les 30 derniers jours, ventes du service et de la caisse.</div><div id="grpBody"><div class="empty">Chargement…</div></div>`, async () => {
+    try {
+      const L = await q(sb.rpc("mes_etablissements_resume"));
+      const M = v => eur(v, 0), pct = (a, b) => b > 0 ? Math.round((a - b) / b * 100) : null;
+      const tot = L.reduce((t, e) => ({ca: t.ca + +e.ca_ttc, ht: t.ht + +e.ca_ht, mg: t.mg + +e.marge_ht}), {ca: 0, ht: 0, mg: 0});
+      const best = L.filter(e => +e.ca_ht > 0).sort((a, b) => (b.marge_ht / b.ca_ht) - (a.marge_ht / a.ca_ht));
+      const low = best.length > 1 ? best[best.length - 1].id : null;
+      $("grpBody").innerHTML = `<div class="card"><div class="res">
+          <div><div class="l">${TR("Ventes TTC")}</div><div class="v h">${M(tot.ca)}</div></div>
+          <div><div class="l">${TR("Marge HT")}</div><div class="v h" style="color:var(--ok)">${M(tot.mg)}</div></div>
+          <div><div class="l">${TR("Taux de marge")}</div><div class="v h">${tot.ht > 0 ? Math.round(tot.mg / tot.ht * 100) + " %" : "—"}</div></div>
+          <div><div class="l">${TR("Établissements")}</div><div class="v h">${L.length}</div></div></div></div>
+        ${L.map(e => { const tx = +e.ca_ht > 0 ? Math.round(e.marge_ht / e.ca_ht * 100) : null, ev = pct(+e.ca_ttc, +e.ca_ttc_avant);
+          return `<div class="card tap grpE" data-g="${esc(e.id)}" style="margin-bottom:10px${e.id === low ? ";border-color:var(--bad)" : ""}">
+            <div class="row" style="padding:0"><div class="grow"><div class="name">${esc(e.nom)}${ETAB && e.id === ETAB.id ? ` <span class="mut">· ${TR("ouvert")}</span>` : ""}</div>
+              <div class="meta">${e.formule && e.statut === "actif" ? ABO_NOMS[e.formule] + (+e.remise_pct ? " · −" + (+e.remise_pct) + " %" : "") : TR(e.statut === "actif" ? "Abonné" : "Sans abonnement")}${e.derniere_vente ? " · " + TR("dernière vente") + " " + new Date(e.derniere_vente).toLocaleDateString(LOC()) : ""}</div></div>
+              ${e.id === low ? `<span class="badge b-bad">${TR("Marge la plus faible")}</span>` : ""}</div>
+            <div class="res" style="margin-top:10px">
+              <div><div class="l">${TR("Ventes TTC")}</div><div class="v">${M(+e.ca_ttc)}${ev != null ? ` <small style="white-space:nowrap;font-size:13px;color:${ev >= 0 ? "var(--ok)" : "var(--bad)"}">${ev >= 0 ? "+" : ""}${ev} %</small>` : ""}</div></div>
+              <div><div class="l">${TR("Marge HT")}</div><div class="v">${M(+e.marge_ht)}${tx != null ? ` <small class="mut" style="white-space:nowrap;font-size:13px">${tx} %</small>` : ""}</div></div>
+              <div><div class="l">${TR("Stock bas")}</div><div class="v" style="color:${+e.stock_bas ? "var(--amber)" : "inherit"}">${+e.stock_bas}</div></div>
+              <div><div class="l">${TR("Alertes hygiène (7 j)")}</div><div class="v" style="color:${+e.alertes_hyg ? "var(--bad)" : "inherit"}">${+e.alertes_hyg}</div></div></div></div>`; }).join("")}
+        <p class="tip">${TR("Touchez un établissement pour l'ouvrir. L'évolution compare aux 30 jours d'avant.")}</p>`;
+      document.querySelectorAll(".grpE").forEach(c => c.onclick = async () => { const e = L.find(x => x.id === c.dataset.g); if (!e || (ETAB && e.id === ETAB.id)) return closeSheet();
+        closeSheet(); await chooseEtab({id: e.id, nom: e.nom, role: "patron"}); });
+    } catch (e) { $("grpBody").innerHTML = `<div class="empty">${esc(frErr(e))}</div>`; }
+  });
 }
 async function chooseEtab(e) {
   ETAB = {id: e.id, nom: e.nom, role: e.role}; lsSet(EKEY, ETAB);

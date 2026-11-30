@@ -1357,3 +1357,33 @@ revoke all on function public.hyg_equipe_liste(uuid), public.hyg_equipe_enregist
 grant execute on function public.hyg_equipe_liste(uuid), public.hyg_equipe_enregistrer(uuid,bigint,text,text,boolean),
   public.hyg_equipe_retirer(uuid,bigint), public.hyg_verif_code(uuid,bigint,text),
   public.hyg_enregistrer(uuid,bigint,text,text,jsonb,boolean) to authenticated;
+
+-- ================= Migration 21 : remise multi-établissements (30/11/2026) =================
+-- Le payeur est le patron qui a souscrit. Parmi ses abonnements actifs (hors offre pilote), le plus cher paie plein tarif,
+-- les 2e et 3e ont −20 %, à partir du 4e −25 %. Le calcul est fait par la fonction « abonnement ».
+alter table public.abonnements add column if not exists payeur uuid references auth.users(id) on delete set null;
+alter table public.abonnements add column if not exists remise_pct numeric(5,2) not null default 0;
+create index if not exists abonnements_payeur on public.abonnements(payeur);
+update public.abonnements a set payeur = (select m.user_id from public.membres m where m.etab_id = a.etab_id and m.role = 'patron' order by m.depuis limit 1)
+  where a.payeur is null;
+
+-- Vue d'ensemble des établissements d'un patron (formule Pro) : ventes et marge des 30 derniers jours, stock bas, alertes d'hygiène
+create or replace function public.mes_etablissements_resume()
+returns table(id uuid, nom text, formule text, statut text, remise_pct numeric, ca_ttc numeric, ca_ht numeric, marge_ht numeric,
+              ca_ttc_avant numeric, nb_ventes bigint, derniere_vente timestamptz, stock_bas bigint, alertes_hyg bigint)
+language sql stable security definer set search_path = public as $$
+  select e.id, e.nom, a.formule, coalesce(a.statut, 'aucun'), coalesce(a.remise_pct, 0),
+    coalesce((select sum(v.qte * v.prix_ttc) from ventes v where v.etab_id = e.id and v.le >= now() - interval '30 days'), 0),
+    coalesce((select sum(v.qte * v.ht) from ventes v where v.etab_id = e.id and v.le >= now() - interval '30 days'), 0),
+    coalesce((select sum(v.qte * v.marge_ht) from ventes v where v.etab_id = e.id and v.le >= now() - interval '30 days'), 0),
+    coalesce((select sum(v.qte * v.prix_ttc) from ventes v where v.etab_id = e.id and v.le >= now() - interval '60 days' and v.le < now() - interval '30 days'), 0),
+    (select count(*) from ventes v where v.etab_id = e.id and v.le >= now() - interval '30 days' and v.qte > 0),
+    (select max(v.le) from ventes v where v.etab_id = e.id),
+    (select count(*) from produits p where p.etab_id = e.id and p.stock_min > 0 and p.stock < p.stock_min),
+    (select count(*) from hygiene h where h.etab_id = e.id and h.alerte and h.le >= now() - interval '7 days')
+  from membres m join etablissements e on e.id = m.etab_id left join abonnements a on a.etab_id = e.id
+  where m.user_id = auth.uid() and m.role = 'patron'
+  order by e.nom;
+$$;
+revoke all on function public.mes_etablissements_resume() from public, anon;
+grant execute on function public.mes_etablissements_resume() to authenticated;

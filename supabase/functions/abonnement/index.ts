@@ -49,11 +49,48 @@ function tarif(formule: string, resto: boolean, grille: string, devise: string, 
   return { ht, ttc: Math.round(ht * (100 + tva)) / 100 };
 }
 
+// ---------- Remise multi-établissements ----------
+// Un même payeur (le patron qui souscrit) : l'établissement le plus cher paie plein tarif,
+// les 2e et 3e ont −20 %, à partir du 4e −25 %. L'offre pilote n'entre pas dans le groupe.
+const remiseRang = (i: number) => i === 0 ? 0 : i <= 2 ? 20 : 25;
+type Ab = Record<string, any>;
+const pleinHT = (a: Ab) => tarif(String(a.formule), !!a.resto, String(a.grille || "v1"), String(a.devise || "EUR"), 0).ht;
+function prixRemise(a: Ab, r: number) {   // montant prélevé par période (TTC), remise comprise
+  const t = tarif(String(a.formule), !!a.resto, String(a.grille || "v1"), String(a.devise || "EUR"), 0);
+  const ht = Math.round(t.ht * (100 - r)) / 100, tva = a.tva_taux == null ? 20 : +a.tva_taux;
+  const ttc = Math.round(ht * (100 + tva)) / 100;
+  return a.annuel ? Math.round(ttc * MOIS_PAR_AN * 100) / 100 : ttc;
+}
+const classer = (L: Ab[]) => [...L].sort((x, y) => pleinHT(y) - pleinHT(x) || String(x.etab_id).localeCompare(String(y.etab_id)));
+async function groupeActif(admin: any, payeur: string) {
+  const { data } = await admin.from("abonnements").select("*").eq("payeur", payeur).eq("statut", "actif").neq("formule", "pilote");
+  return (data || []) as Ab[];
+}
+// Recalcule la remise et le montant de chaque abonnement actif du payeur (et met à jour Mollie si besoin)
+async function regrouper(admin: any, payeur: string) {
+  const L = classer(await groupeActif(admin, payeur));
+  for (let i = 0; i < L.length; i++) {
+    const a = L[i], r = remiseRang(i), montant = prixRemise(a, r);
+    if (+a.remise_pct === r && Math.abs(+a.montant_ttc - montant) < 0.005) continue;
+    if (a.mollie_abonnement && a.mollie_client) {
+      try { await mollie(`/customers/${a.mollie_client}/subscriptions/${a.mollie_abonnement}`, "PATCH", { amount: { currency: String(a.devise || "EUR"), value: euros(montant) } }); }
+      catch (_) { continue; }   // on réessaiera au prochain recalcul
+    }
+    await admin.from("abonnements").update({ remise_pct: r, montant_ttc: montant, maj: new Date().toISOString() }).eq("etab_id", a.etab_id);
+  }
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   try {
     const url = Deno.env.get("SUPABASE_URL")!;
     const auth = req.headers.get("Authorization") || "";
+    const service = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
+    if (auth === "Bearer " + service) {   // appel interne du webhook Mollie
+      const b0 = await req.json();
+      if (b0.action === "regrouper" && /^[0-9a-f-]{36}$/.test(String(b0.payeur || ""))) { await regrouper(createClient(url, service), String(b0.payeur)); return json({ ok: true }); }
+      return json({ error: "Action inconnue" }, 400);
+    }
     const userClient = createClient(url, Deno.env.get("SUPABASE_ANON_KEY")!, { global: { headers: { Authorization: auth } } });
     const { data: u } = await userClient.auth.getUser();
     if (!u?.user) return json({ error: "Connexion requise" }, 401);
@@ -66,7 +103,13 @@ Deno.serve(async (req) => {
     const { data: et } = await admin.from("etablissements").select("nom,options").eq("id", etab).single();
     const pays = String(et?.options?.pays || "FR"), fac = (et?.options?.facturation || {}) as Record<string, string>;
     const { data: ab0 } = await admin.from("abonnements").select("*").eq("etab_id", etab).maybeSingle();
-    const ab = ab0 || { etab_id: etab, statut: "aucun" };
+    const ab: Ab = ab0 || { etab_id: etab, statut: "aucun" };
+    const payeur = String(ab.payeur || u.user.id);
+
+    if (b.action === "devis") {   // pour l'affichage : prix pleins des autres abonnements actifs du même payeur
+      const L = (await groupeActif(admin, u.user.id)).filter((x) => x.etab_id !== etab);
+      return json({ autres: L.map(pleinHT) });
+    }
 
     if (b.action === "souscrire") {
       const formule = String(b.formule);
@@ -81,8 +124,10 @@ Deno.serve(async (req) => {
       if (ab.statut === "actif" && ab.mollie_abonnement) return json({ error: "Un abonnement est déjà actif : utilisez « Changer de formule »" }, 400);
       const resto = !!b.resto && formule !== "pro";
       const annuel = !!b.annuel && formule !== "pilote";
-      const t = tarif(formule, resto, GRILLE_ACTUELLE, devise, tva);
-      const periode = annuel ? Math.round(t.ttc * MOIS_PAR_AN * 100) / 100 : t.ttc;
+      const cand: Ab = { etab_id: etab, formule, resto, grille: GRILLE_ACTUELLE, devise, tva_taux: tva, annuel };
+      const groupe = (await groupeActif(admin, u.user.id)).filter((x) => x.etab_id !== etab);
+      const remise = formule === "pilote" ? 0 : remiseRang(groupe.filter((x) => pleinHT(x) >= pleinHT(cand)).length);
+      const periode = prixRemise(cand, remise);
       let client = ab.mollie_client;
       if (!client) {
         const c = await mollie("/customers", "POST", { name: et?.nom || "Établissement", email: u.user.email, metadata: { etab } });
@@ -95,11 +140,12 @@ Deno.serve(async (req) => {
         sequenceType: "first",
         redirectUrl: APP + "?abonnement=retour",
         webhookUrl: url + "/functions/v1/mollie-webhook",
-        metadata: { etab, formule, resto, annuel, ttc: periode, devise, tva, grille: GRILLE_ACTUELLE },
+        metadata: { etab, formule, resto, annuel, ttc: periode, devise, tva, grille: GRILLE_ACTUELLE, remise, payeur: u.user.id },
       });
       await admin.from("abonnements").upsert({
         etab_id: etab, formule, resto, statut: ab.statut === "actif" ? "actif" : "en_attente",
         montant_ttc: periode, annuel, mollie_client: client, grille: GRILLE_ACTUELLE, devise, tva_taux: tva, maj: new Date().toISOString(),
+        payeur: u.user.id, remise_pct: remise,
       });
       return json({ url: p._links.checkout.href });
     }
@@ -125,13 +171,13 @@ Deno.serve(async (req) => {
       if (!FORMULES.includes(formule) || formule === "pilote") return json({ error: "Formule non disponible" }, 400);
       const resto = !!b.resto && formule !== "pro";
       const devise = String(ab.devise || "EUR"), tva = ab.tva_taux == null ? 20 : +ab.tva_taux;
-      const t = tarif(formule, resto, String(ab.grille || "v1"), devise, tva);
-      const periode = ab.annuel ? Math.round(t.ttc * MOIS_PAR_AN * 100) / 100 : t.ttc;
+      const periode = prixRemise({ ...ab, formule, resto, devise, tva_taux: tva }, +(ab.remise_pct || 0));
       await mollie(`/customers/${ab.mollie_client}/subscriptions/${ab.mollie_abonnement}`, "PATCH", {
         amount: { currency: devise, value: euros(periode) },
         description: `${NOMS[formule]}${resto ? " + Dosis Resto" : ""} – ${etab.slice(0, 8)}`,
       });
-      await admin.from("abonnements").update({ formule, resto, montant_ttc: periode, maj: new Date().toISOString() }).eq("etab_id", etab);
+      await admin.from("abonnements").update({ formule, resto, montant_ttc: periode, payeur, maj: new Date().toISOString() }).eq("etab_id", etab);
+      await regrouper(admin, payeur);   // le classement du groupe peut changer avec la nouvelle formule
       return json({ ok: true });
     }
 
@@ -139,7 +185,8 @@ Deno.serve(async (req) => {
       if (ab.mollie_abonnement) {
         try { await mollie(`/customers/${ab.mollie_client}/subscriptions/${ab.mollie_abonnement}`, "DELETE"); } catch (_) { /* déjà annulé */ }
       }
-      await admin.from("abonnements").update({ statut: "annule", mollie_abonnement: null, maj: new Date().toISOString() }).eq("etab_id", etab);
+      await admin.from("abonnements").update({ statut: "annule", mollie_abonnement: null, remise_pct: 0, maj: new Date().toISOString() }).eq("etab_id", etab);
+      await regrouper(admin, payeur);   // les autres établissements remontent dans le classement
       return json({ ok: true });
     }
 
