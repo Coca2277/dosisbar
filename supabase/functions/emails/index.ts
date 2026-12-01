@@ -29,7 +29,29 @@ Dosis Bar · Paris Rhum Club SAS · <a href="https://dosisbar.com" style="color:
 </div></body></html>`;
 }
 
-type Row = { type: string; nom: string; fin_essai: string | null; paye_jusqu: string | null };
+type Row = { type: string; nom: string; fin_essai: string | null; paye_jusqu: string | null; info?: Record<string, any> | null };
+
+// E-mails pour l'administrateur (toujours en français)
+const FORMULES: Record<string, string> = { pilote: "Bar pilote", bar: "Dosis Bar", pro: "Dosis Bar Pro" };
+const HUMEURS: Record<string, string> = { aime: "👍 J'aime", manque: "💡 Il manque quelque chose", bloque: "⚠️ Je suis bloqué" };
+const PAYS: Record<string, string> = { FR: "France", ES: "Espagne", BE: "Belgique", CH: "Suisse", GB: "Royaume-Uni", US: "États-Unis", DE: "Allemagne", IT: "Italie", PT: "Portugal", LU: "Luxembourg", MC: "Monaco" };
+function contenuAdmin(r: Row) {
+  const i = r.info || {}, nom = esc(r.nom), lig = (l: string, v: unknown) => v == null || v === "" ? "" : `<tr><td style="padding:4px 12px 4px 0;color:#7a6e62">${l}</td><td style="padding:4px 0"><b>${esc(v)}</b></td></tr>`;
+  const tab = (rows: string) => `<table style="border-collapse:collapse;font-size:15px;margin:6px 0 4px">${rows}</table>`;
+  const STATS = APP + "?ouvrir=stats";
+  if (r.type === "admin_nouveau") return { sujet: `🆕 Nouvel établissement : ${r.nom}`, html: page(`Nouvel établissement inscrit`,
+    `<p>Un nouveau patron vient de créer son établissement sur Dosis Bar.</p>${tab(lig("Établissement", r.nom) + lig("Patron", i.patron) + lig("Pays", PAYS[i.pays] || i.pays) + lig("Fin de l'essai gratuit", jour(r.fin_essai)))}<p>C'est le bon moment pour l'appeler ou lui écrire : un premier contact pendant l'essai aide beaucoup à le transformer en abonné.</p>`, "Voir les statistiques", STATS, "fr") };
+  if (r.type === "admin_abonne") {
+    const f = (FORMULES[i.formule] || i.formule) + (i.resto && i.formule === "bar" ? " + Resto" : "");
+    const m = i.montant != null ? new Intl.NumberFormat("fr-FR", { style: "currency", currency: i.devise || "EUR" }).format(+i.montant) + " TTC " + (i.annuel ? "par an" : "par mois") : "";
+    return { sujet: `💳 Nouvel abonné : ${r.nom} (${f})`, html: page(`Nouvel abonnement payé`,
+      `<p>Bonne nouvelle : un établissement vient de s'abonner.</p>${tab(lig("Établissement", r.nom) + lig("Patron", i.patron) + lig("Formule", f) + lig("Montant", m) + (+i.remise ? lig("Remise multi-établissements", `−${+i.remise} %`) : "") + lig("Payé jusqu'au", jour(r.paye_jusqu)))}`, "Voir les statistiques", STATS, "fr") };
+  }
+  if (r.type === "admin_resilie") return { sujet: `❌ Résiliation : ${r.nom}`, html: page(`Un abonnement a été résilié`,
+    `<p>Un établissement a résilié son abonnement.</p>${tab(lig("Établissement", r.nom) + lig("Patron", i.patron) + lig("Formule", FORMULES[i.formule] || i.formule) + lig("Accès jusqu'au", jour(r.paye_jusqu)))}<p>Un petit message pour comprendre pourquoi peut vous aider à améliorer l'application.</p>`, "Voir les statistiques", STATS, "fr") };
+  return { sujet: `💬 Nouvel avis : ${r.nom}`, html: page(`Nouvel avis reçu`,
+    `${tab(lig("Établissement", r.nom) + lig("De", i.auteur) + lig("Rôle", i.role) + lig("Avis", HUMEURS[i.humeur] || i.humeur) + lig("Écran", i.ecran))}<p style="background:#f6f2ec;border-radius:10px;padding:14px 16px;white-space:pre-wrap">${esc(i.message)}</p>`, "Lire les avis", APP + "?ouvrir=avis", "fr") };
+}
 const PRIX_BAR: Record<string, [number, string]> = { EUR: [35, "€"], GBP: [32, "£"], CHF: [45, "CHF"], USD: [49, "$"] };
 function prixBar(pays: string, l: Lang) {
   const dev = ({ GB: "GBP", CH: "CHF", US: "USD" } as Record<string, string>)[pays] || "EUR", [v, sym] = PRIX_BAR[dev];
@@ -133,10 +155,11 @@ Deno.serve(async () => {
     // On réserve d'abord : si deux appels se croisent, un seul envoie
     const { error: dup } = await admin.from("emails_envoyes").insert({ etab_id: r.etab_id, type: r.type, cle: r.cle });
     if (dup) continue;
-    const c = contenu(r, langs[r.etab_id] || "fr", paysDe[r.etab_id] || "FR");
+    const adminMail = String(r.type).startsWith("admin_");
+    const c = adminMail ? contenuAdmin(r) : contenu(r, langs[r.etab_id] || "fr", paysDe[r.etab_id] || "FR");
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: "Dosis Bar <contact@dosisbar.com>", to: [r.email], reply_to: "contact@dosisbar.com", subject: c.sujet, html: c.html }),
+      body: JSON.stringify({ from: "Dosis Bar <contact@dosisbar.com>", to: String(r.email).split(",").filter(Boolean), reply_to: adminMail && r.info?.patron ? r.info.patron : "contact@dosisbar.com", subject: c.sujet, html: c.html }),
     });
     if (res.ok) envoyes++;
     else { console.error("Resend", res.status, await res.text()); await admin.from("emails_envoyes").delete().match({ etab_id: r.etab_id, type: r.type, cle: r.cle }); }

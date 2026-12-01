@@ -2601,6 +2601,9 @@ async function chooseEtab(e) {
   S = Object.assign(emptyState(), lsGet(CKEY + "." + e.id) || {}); S.bar = e.nom; liveNorm(); S.zone = lsGet("dosisbar.zone") || "comptoir";
   hideAuth(); closeSheet(); checkAdmin(); releveDone = false; setSync("ok"); go(isBarman() ? "service" : "home"); if (!isBarman()) { aboRetour(); ensurePrc();
     if (/[?&]ouvrir=abonnement/.test(location.search)) { history.replaceState(null, "", location.pathname); setTimeout(aboSheet, 400); } }
+  const ouvrir = (location.search.match(/[?&]ouvrir=(stats|avis)\b/) || [])[1];
+  if (ouvrir) { history.replaceState(null, "", location.pathname);   // liens des e-mails de l'administrateur
+    sb.rpc("est_admin").then(({data}) => { if (data) { IS_ADMIN = true; setTimeout(ouvrir === "stats" ? statsSheet : avisList, 500); } }, () => {}); }
   try { await loadCloud(); render(); } catch (err) { toast(frErr(err)); setSync(isNetErr(err) ? "off" : "err"); }
   flush(); startPoll();
 }

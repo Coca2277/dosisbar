@@ -1457,3 +1457,74 @@ begin
 end $$;
 revoke all on function public.stats_admin() from public, anon;
 grant execute on function public.stats_admin() to authenticated;
+
+-- ================= Migration 23 : notifications e-mail à l'administrateur (01/12/2026) =================
+-- Nouvel établissement inscrit, abonnement payé, résiliation, nouvel avis : un e-mail à l'adresse du compte administrateur.
+alter table public.emails_envoyes drop constraint if exists emails_envoyes_type_check;
+alter table public.emails_envoyes add constraint emails_envoyes_type_check
+  check (type in ('bienvenue','essai_fin','paiement_refuse','admin_nouveau','admin_abonne','admin_resilie','admin_avis'));
+
+drop function if exists public.emails_a_envoyer();
+create or replace function public.emails_a_envoyer() returns table
+  (etab_id uuid, type text, cle text, email text, nom text, fin_essai date, paye_jusqu date, info jsonb)
+language plpgsql stable security definer set search_path = public, auth as $$
+declare auj date := (now() at time zone 'Europe/Paris')::date;
+        adm text := (select string_agg(u.email, ',') from admins d join auth.users u on u.id = d.user_id where u.email is not null);
+begin
+  return query
+  with b as (
+    select e.id, e.nom, e.cree_le, e.options, public._acces(e.id) as acc,
+      (select m.email from membres m where m.etab_id = e.id and m.role = 'patron' order by m.depuis limit 1) as mail,
+      exists (select 1 from membres m join admins d on d.user_id = m.user_id where m.etab_id = e.id and m.role = 'patron') as a_moi
+    from etablissements e
+  ), dus as (
+    -- Bienvenue : établissements créés depuis la mise en service des emails, dans les 7 derniers jours
+    select b.id, 'bienvenue'::text t, ''::text k, b.mail, b.nom, (b.acc->>'fin_essai')::date fe, null::date pj, null::jsonb inf
+      from b where b.cree_le >= '2026-11-20 00:00+01' and b.cree_le > now() - interval '7 days'
+    union all
+    -- Fin d'essai : de J-3 au jour J, si toujours en essai (ni abonné, ni admin)
+    select b.id, 'essai_fin', b.acc->>'fin_essai', b.mail, b.nom, (b.acc->>'fin_essai')::date, null, null
+      from b where b.acc->>'etat' = 'essai' and not coalesce((b.acc->>'admin')::boolean, false)
+       and (b.acc->>'fin_essai')::date - auj between 0 and 3
+    union all
+    -- Paiement refusé : abonnement impayé, un email par paiement refusé (des 7 derniers jours)
+    select b.id, 'paiement_refuse', p.id, b.mail, b.nom, null, a.paye_jusqu, null
+      from b join abonnements a on a.etab_id = b.id and a.statut = 'impaye'
+      join lateral (select x.id from paiements x where x.etab_id = b.id and x.statut in ('failed','charged_back')
+                    and x.le > now() - interval '7 days' order by x.le desc limit 1) p on true
+    union all
+    -- Administrateur : nouvel établissement inscrit (hors les siens)
+    select b.id, 'admin_nouveau', '', adm, b.nom, (b.acc->>'fin_essai')::date, null,
+      jsonb_build_object('patron', b.mail, 'pays', coalesce(b.options->>'pays', 'FR'), 'cree', b.cree_le)
+      from b where not b.a_moi and b.cree_le > now() - interval '7 days'
+    union all
+    -- Administrateur : abonnement payé (un e-mail par abonnement Mollie)
+    select b.id, 'admin_abonne', coalesce(a.mollie_abonnement, a.formule), adm, b.nom, null, a.paye_jusqu,
+      jsonb_build_object('patron', b.mail, 'formule', a.formule, 'resto', a.resto, 'montant', a.montant_ttc, 'annuel', a.annuel, 'devise', coalesce(a.devise, 'EUR'), 'remise', a.remise_pct)
+      from b join abonnements a on a.etab_id = b.id and a.statut = 'actif'
+      where not b.a_moi and a.maj > now() - interval '7 days'
+    union all
+    -- Administrateur : résiliation
+    select b.id, 'admin_resilie', coalesce(a.paye_jusqu::text, ''), adm, b.nom, null, a.paye_jusqu,
+      jsonb_build_object('patron', b.mail, 'formule', a.formule)
+      from b join abonnements a on a.etab_id = b.id and a.statut = 'annule'
+      where not b.a_moi and a.maj > now() - interval '7 days'
+    union all
+    -- Administrateur : nouvel avis d'un patron ou d'un membre de l'équipe
+    select v.etab_id, 'admin_avis', v.id::text, adm, coalesce(v.etab_nom, b.nom), null, null,
+      jsonb_build_object('auteur', v.email, 'humeur', v.humeur, 'message', left(v.message, 1500), 'ecran', v.ecran, 'role', v.role)
+      from avis v join b on b.id = v.etab_id
+      where v.cree_le > now() - interval '7 days' and not b.a_moi
+  )
+  select d.id, d.t, d.k, d.mail, d.nom, d.fe, d.pj, d.inf from dus d
+  where d.mail is not null
+    and not exists (select 1 from emails_envoyes s where s.etab_id = d.id and s.type = d.t and s.cle = d.k);
+end $$;
+revoke all on function public.emails_a_envoyer() from public, anon, authenticated;
+grant execute on function public.emails_a_envoyer() to service_role;
+
+-- Les e-mails partent toutes les 10 minutes (au lieu d'une fois par heure)
+select cron.unschedule('dosis-emails') where exists (select 1 from cron.job where jobname = 'dosis-emails');
+select cron.schedule('dosis-emails', '*/10 * * * *',
+  $c$ select net.http_post(url := 'https://zksoxdoqfabbhzwyymbp.supabase.co/functions/v1/emails',
+       headers := '{"Content-Type":"application/json"}'::jsonb, body := '{}'::jsonb) $c$);
