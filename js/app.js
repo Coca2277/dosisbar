@@ -2232,8 +2232,8 @@ function settingsSheet() {
       + `<div class="gap"></div><button class="btn danger" id="sReset">Remettre les données d'exemple</button>`;
   openSheet(`<h2 class="h">Réglages</h2><div class="sub">${MODE === "cloud" ? "Enregistré en ligne pour toute l'équipe" : "Mode essai : données gardées dans ce navigateur"}</div>
     <div class="field"><label for="sBar">Nom de l'établissement</label><input id="sBar" value="${esc(S.bar)}" placeholder="Ex : Le Comptoir" maxlength="80"></div>
-    <div class="field"><label for="sT">Objectif spiritueux et cocktails : <b id="sTl" style="color:var(--amber2)">${S.target} %</b></label><input id="sT" class="range" type="range" min="60" max="90" value="${S.target}"></div>
-    <div class="field"><label for="sT2">Objectif bouteilles et canettes servies entières (bière, soft, eau) : <b id="sT2l" style="color:var(--amber2)">${S.target2 ?? 65} %</b></label><input id="sT2" class="range" type="range" min="40" max="85" value="${S.target2 ?? 65}"></div>
+    <div class="field"><label for="sT">Objectif spiritueux et cocktails : <b id="sTl" style="color:var(--amber2)">${S.target} %</b></label><input id="sT" class="range" type="range" min="30" max="90" value="${S.target}"></div>
+    <div class="field"><label for="sT2">Objectif bouteilles et canettes servies entières (bière, soft, eau) : <b id="sT2l" style="color:var(--amber2)">${S.target2 ?? 65} %</b></label><input id="sT2" class="range" type="range" min="30" max="85" value="${S.target2 ?? 65}"></div>
     <div class="field"><label for="sV">Verres vendus par mois et par produit (pour les estimations)</label><input id="sV" inputmode="decimal" value="${S.vol}"></div>
     <button class="btn" id="sSave">Enregistrer</button>
     <button class="btn ghost" id="sPy" style="margin-top:10px">🌍 Pays, TVA et devise · ${esc(PAYS.paysName(PAYS.pays()))}</button>
