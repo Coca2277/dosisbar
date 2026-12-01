@@ -1387,3 +1387,73 @@ language sql stable security definer set search_path = public as $$
 $$;
 revoke all on function public.mes_etablissements_resume() from public, anon;
 grant execute on function public.mes_etablissements_resume() to authenticated;
+
+-- ================= Migration 22 : statistiques (01/12/2026) =================
+-- Mesure d'audience du site, sans cookie et sans adresse IP : jour, page, provenance, langue, nouvelle visite ou page suivante.
+create table if not exists public.visites (
+  id     bigint generated always as identity primary key,
+  le     timestamptz not null default now(),
+  page   text not null check (char_length(page) <= 40),
+  src    text check (char_length(src) <= 40),
+  lang   text check (char_length(lang) <= 8),
+  nouvelle boolean not null default true,
+  mobile boolean
+);
+create index if not exists visites_le on public.visites(le);
+alter table public.visites enable row level security;
+revoke all on public.visites from anon, authenticated;   -- écriture par la fonction ci-dessous, lecture par l'administrateur seulement
+
+create or replace function public.compter_visite(p_page text, p_src text, p_lang text, p_nouvelle boolean, p_mobile boolean) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if (select count(*) from visites where le >= now() - interval '1 hour') > 20000 then return; end if;   -- garde-fou contre les abus
+  if random() < 0.002 then delete from visites where le < now() - interval '25 months'; end if;   -- conservation : 25 mois au plus
+  insert into visites(page, src, lang, nouvelle, mobile)
+  values (left(regexp_replace(coalesce(p_page, ''), '[^a-z0-9_-]', '', 'g'), 40),
+          nullif(left(regexp_replace(lower(coalesce(p_src, '')), '[^a-z0-9._-]', '', 'g'), 40), ''),
+          nullif(left(regexp_replace(lower(coalesce(p_lang, '')), '[^a-z-]', '', 'g'), 8), ''),
+          coalesce(p_nouvelle, true), p_mobile);
+end $$;
+revoke all on function public.compter_visite(text,text,text,boolean,boolean) from public;
+grant execute on function public.compter_visite(text,text,text,boolean,boolean) to anon, authenticated;
+
+-- Tableau de bord de l'administrateur : inscriptions, établissements, essais, abonnés, revenu mensuel, visites
+create or replace function public.stats_admin() returns jsonb
+language plpgsql stable security definer set search_path = public, auth as $$
+declare r jsonb; auj date := (now() at time zone 'Europe/Paris')::date;
+begin
+  if not exists(select 1 from admins where user_id = auth.uid()) then raise exception 'Accès réservé'; end if;
+  with etab as (
+    select e.id, e.cree_le, a.statut, a.formule, coalesce(a.resto, false) resto, a.montant_ttc, a.annuel, a.devise, a.tva_taux, a.remise_pct,
+      (select (_acces(e.id))->>'etat') etat
+    from etablissements e left join abonnements a on a.etab_id = e.id
+    where not exists (select 1 from membres m join admins d on d.user_id = m.user_id where m.etab_id = e.id and m.role = 'patron')
+  )
+  select jsonb_build_object(
+    'comptes', (select count(*) from auth.users),
+    'comptes_7', (select count(*) from auth.users where created_at >= now() - interval '7 days'),
+    'comptes_30', (select count(*) from auth.users where created_at >= now() - interval '30 days'),
+    'actifs_7', (select count(*) from auth.users where last_sign_in_at >= now() - interval '7 days'),
+    'inscrits_jour', (select coalesce(jsonb_object_agg(j, n), '{}'::jsonb) from (select ((created_at at time zone 'Europe/Paris')::date)::text j, count(*) n from auth.users where created_at >= now() - interval '30 days' group by 1) x),
+    'etabs', (select count(*) from etab),
+    'essai', (select count(*) from etab where etat = 'essai'),
+    'lecture', (select count(*) from etab where etat = 'lecture'),
+    'abonnes', (select count(*) from etab where statut = 'actif'),
+    'formules', (select coalesce(jsonb_object_agg(k, n), '{}'::jsonb) from (select formule || case when resto and formule = 'bar' then '+resto' else '' end k, count(*) n from etab where statut = 'actif' group by 1) x),
+    'impayes', (select count(*) from etab where statut = 'impaye'),
+    'mrr', (select coalesce(jsonb_object_agg(d, round(v, 2)), '{}'::jsonb) from (select coalesce(devise, 'EUR') d, sum(montant_ttc / (1 + coalesce(tva_taux, 20) / 100) / case when annuel then 12 else 1 end) v from etab where statut = 'actif' group by 1) x),
+    'visites_30', (select count(*) from visites where nouvelle and le >= now() - interval '30 days'),
+    'pages_30', (select count(*) from visites where le >= now() - interval '30 days'),
+    'visites_7', (select count(*) from visites where nouvelle and le >= now() - interval '7 days'),
+    'visites_auj', (select count(*) from visites where nouvelle and (le at time zone 'Europe/Paris')::date = auj),
+    'visites_jour', (select coalesce(jsonb_object_agg(j, n), '{}'::jsonb) from (select ((le at time zone 'Europe/Paris')::date)::text j, count(*) n from visites where nouvelle and le >= now() - interval '30 days' group by 1) x),
+    'sources', (select coalesce(jsonb_agg(jsonb_build_object('k', k, 'n', n) order by n desc), '[]'::jsonb) from (select coalesce(src, 'direct') k, count(*) n from visites where nouvelle and le >= now() - interval '30 days' group by 1 order by 2 desc limit 8) x),
+    'pages', (select coalesce(jsonb_agg(jsonb_build_object('k', k, 'n', n) order by n desc), '[]'::jsonb) from (select page k, count(*) n from visites where le >= now() - interval '30 days' group by 1 order by 2 desc limit 8) x),
+    'langues', (select coalesce(jsonb_agg(jsonb_build_object('k', k, 'n', n) order by n desc), '[]'::jsonb) from (select coalesce(lang, '?') k, count(*) n from visites where nouvelle and le >= now() - interval '30 days' group by 1 order by 2 desc limit 6) x),
+    'mobile_pct', (select round(100.0 * count(*) filter (where mobile) / nullif(count(*), 0)) from visites where nouvelle and le >= now() - interval '30 days'),
+    'avis_non_lus', (select count(*) from avis where not coalesce(lu, false))
+  ) into r;
+  return r;
+end $$;
+revoke all on function public.stats_admin() from public, anon;
+grant execute on function public.stats_admin() to authenticated;

@@ -2385,11 +2385,12 @@ function dangerSheet() {
 let IS_ADMIN = false;
 function avisBtns() {
   return `<div class="avis-cta"><div class="grow"><div class="name">Votre avis compte</div><div class="meta">Une idée, un manque, un bug : dites-le-nous, on corrige vite.</div></div><button class="mini" id="avisGo">Donner mon avis</button></div>`
-    + (IS_ADMIN ? `<button class="btn ghost" id="avisRead">Avis reçus</button>` : "");
+    + (IS_ADMIN ? `<button class="btn ghost" id="avisRead">Avis reçus</button><button class="btn ghost" id="statsRead" style="margin-top:10px">📈 Statistiques</button>` : "");
 }
 function armAvis() {
   if ($("avisGo")) $("avisGo").onclick = avisSheet;
   if ($("avisRead")) $("avisRead").onclick = avisList;
+  if ($("statsRead")) $("statsRead").onclick = statsSheet;
 }
 function avisSheet() {
   const ecran = (document.querySelector(".view.on") || {}).id || "";
@@ -2433,7 +2434,41 @@ async function avisList() {
     } catch (e) { $("avL").innerHTML = `<div class="empty">${esc(frErr(e))}</div>`; }
   });
 }
-function checkAdmin() { if (MODE === "cloud" && sb) sb.rpc("est_admin").then(({data}) => { IS_ADMIN = !!data; }, () => {}); }
+function checkAdmin() { if (MODE === "cloud" && sb) sb.rpc("est_admin").then(({data}) => { IS_ADMIN = !!data; if (IS_ADMIN) try { localStorage.setItem("dosis.nostat", "1"); } catch (e) {} }, () => {}); }
+
+/* ================= Statistiques (administrateur) ================= */
+const SRC_NOMS = {instagram: "Instagram", facebook: "Facebook", google: "Google", bing: "Bing", x: "X (Twitter)", tiktok: "TikTok", whatsapp: "WhatsApp", linkedin: "LinkedIn", direct: "Accès direct"};
+const PAGE_NOMS = {accueil: "Accueil du site", app: "Application", guide: "Guide", cgv: "CGV", conditions: "Conditions", confidentialite: "Confidentialité", "mentions-legales": "Mentions légales"};
+const FORM_NOMS = {pilote: "Bar pilote", bar: "Dosis Bar", "bar+resto": "Dosis Bar + Resto", pro: "Dosis Bar Pro"};
+function statsSheet() {
+  openSheet(`<h2 class="h">Statistiques</h2><div class="sub">Visible par vous seul. Vos propres visites ne sont pas comptées.</div><div id="stBody"><div class="empty">Chargement…</div></div>`, async () => {
+    try {
+      const d = await q(sb.rpc("stats_admin"));
+      const n = v => (+v || 0).toLocaleString(LOC());
+      const days = [...Array(30)].map((_, i) => { const x = new Date(); x.setDate(x.getDate() - 29 + i); return x.toLocaleDateString("sv-SE", {timeZone: "Europe/Paris"}); });
+      const vis = days.map(j => +(d.visites_jour || {})[j] || 0), ins = days.map(j => +(d.inscrits_jour || {})[j] || 0), mx = Math.max(1, ...vis, ...ins);
+      const bars = `<div style="display:flex;align-items:flex-end;gap:3px;height:120px;margin:12px 0 4px">${days.map((j, i) => `<div title="${j} : ${vis[i]} visites, ${ins[i]} inscriptions" style="flex:1;display:flex;flex-direction:column;justify-content:flex-end;height:100%;gap:2px">
+          <div style="height:${vis[i] / mx * 100}%;min-height:${vis[i] ? 2 : 0}px;background:var(--amber);border-radius:3px 3px 0 0"></div>${ins[i] ? `<div style="height:${Math.max(4, ins[i] / mx * 100)}%;background:var(--ok);border-radius:2px"></div>` : ""}</div>`).join("")}</div>
+        <div class="meta" style="display:flex;justify-content:space-between"><span>${new Date(days[0]).toLocaleDateString(LOC(), {day: "numeric", month: "short"})}</span><span><span style="color:var(--amber)">■</span> ${TR("visites")} · <span style="color:var(--ok)">■</span> ${TR("inscriptions")}</span><span>${TR("aujourd'hui")}</span></div>`;
+      const list = (L, names) => (L || []).length ? (L || []).map(x => `<div class="row"><div class="grow">${esc(names[x.k] || x.k)}</div><b>${n(x.n)}</b></div>`).join("") : `<div class="empty">${TR("Pas encore de données.")}</div>`;
+      const mrr = Object.entries(d.mrr || {}).map(([c, v]) => moneyC(+v, c)).join(" + ") || moneyC(0, "EUR");
+      const box = (l, v, s) => `<div><div class="l">${l}</div><div class="v h">${v}</div>${s ? `<div class="meta">${s}</div>` : ""}</div>`;
+      $("stBody").innerHTML = `
+        <div class="lbl"><span>Site dosisbar.com</span><span class="mut">30 jours</span></div>
+        <div class="card"><div class="res">${box(TR("Visites"), n(d.visites_30), n(d.visites_7) + " " + TR("sur 7 jours"))}${box(TR("Aujourd'hui"), n(d.visites_auj))}${box(TR("Pages vues"), n(d.pages_30))}${box(TR("Sur mobile"), d.mobile_pct == null ? "—" : d.mobile_pct + " %")}</div>${bars}</div>
+        <div class="lbl"><span>D'où viennent les visiteurs</span></div><div class="card list">${list(d.sources, SRC_NOMS)}</div>
+        <div class="lbl"><span>Pages les plus vues</span></div><div class="card list">${list(d.pages, PAGE_NOMS)}</div>
+        <div class="lbl"><span>Langues</span></div><div class="card list">${list(d.langues, Object.fromEntries((d.langues || []).map(x => { let nm = x.k; try { nm = new Intl.DisplayNames([LOC()], {type: "language"}).of(x.k) || x.k; } catch (e) {} return [x.k, nm.charAt(0).toUpperCase() + nm.slice(1)]; })))}</div>
+        <div class="lbl"><span>Comptes</span></div>
+        <div class="card"><div class="res">${box(TR("Comptes créés"), n(d.comptes), "+" + n(d.comptes_7) + " " + TR("sur 7 jours") + " · +" + n(d.comptes_30) + " " + TR("sur 30 jours"))}${box(TR("Connectés cette semaine"), n(d.actifs_7))}</div></div>
+        <div class="lbl"><span>Établissements</span><span class="mut">${TR("hors les vôtres")}</span></div>
+        <div class="card"><div class="res">${box(TR("Établissements"), n(d.etabs))}${box(TR("En essai gratuit"), n(d.essai))}${box(TR("Abonnés"), n(d.abonnes), d.impayes ? n(d.impayes) + " " + TR("impayé(s)") : "")}${box(TR("Essai terminé sans abonnement"), n(d.lecture))}</div></div>
+        <div class="card list" style="margin-top:10px">${Object.keys(d.formules || {}).length ? Object.entries(d.formules).map(([k, v]) => `<div class="row"><div class="grow">${esc(FORM_NOMS[k] || k)}</div><b>${n(v)}</b></div>`).join("") : `<div class="empty">${TR("Aucun abonné pour l'instant.")}</div>`}</div>
+        <div class="card" style="margin-top:10px"><div class="res">${box(TR("Revenu mensuel (HT)"), mrr, TR("abonnements actifs, remises comprises"))}${box(TR("Avis non lus"), n(d.avis_non_lus))}</div></div>
+        <p class="tip">${TR("Pour savoir quel Reel amène des visiteurs, ajoutez ?utm_source=reel-ep2 (par exemple) au lien de votre bio ou de vos stories.")}</p>`;
+    } catch (e) { $("stBody").innerHTML = `<div class="empty">${esc(frErr(e))}</div>`; }
+  });
+}
 
 
 /* ================= Connexion, compte, établissement ================= */

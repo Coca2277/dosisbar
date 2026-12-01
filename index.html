@@ -321,5 +321,6 @@ var TVA = 1 + (window.DOSIS_PAYS ? window.DOSIS_PAYS.rate("alc") : 0.2);
   document.querySelectorAll("[data-px]").forEach(function (e) { var k = e.getAttribute("data-px"), an = /_an$/.test(k), v = Z[1][k.replace("_an", "")];
     if (v != null) e.textContent = f.format(an ? v * 10 : v); }); })();
 </script>
+<script src="js/visite.js" defer></script>
 </body>
 </html>
